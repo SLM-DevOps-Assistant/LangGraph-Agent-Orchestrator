@@ -1,0 +1,104 @@
+"""FastAPI application factory and lifecycle management."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.agents.bootstrap import create_agent_registry
+from app.agents.registry import AgentRegistry
+from app.api.router import api_router
+from app.config import Settings, get_settings
+from app.core.errors import register_exception_handlers
+from app.core.logging import get_logger, setup_logging
+from app.graph.builder import build_orchestrator_graph
+from app.infrastructure.checkpointer import create_checkpointer
+from app.infrastructure.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
+from app.infrastructure.mcp_client import HTTPMCPClient, MCPClientProtocol
+
+logger = get_logger("main")
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    llm_client: LLMClientProtocol | None = None,
+    mcp_client: MCPClientProtocol | None = None,
+    registry: AgentRegistry | None = None,
+) -> FastAPI:
+    """
+    Create and configure the Agent Orchestrator FastAPI application.
+
+    Accepts optional dependency overrides for clean integration testing.
+    """
+    app_settings = settings or get_settings()
+    setup_logging(app_settings.log_level)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        logger.info(
+            "Starting %s v%s | env=%s | checkpointer=%s | llm=%s | github_mcp=%s (readonly=%s)",
+            app_settings.app_name,
+            app_settings.app_version,
+            app_settings.environment,
+            app_settings.checkpointer_backend,
+            app_settings.llm_base_url,
+            app_settings.mcp_server_url,
+            app_settings.mcp_readonly,
+        )
+
+        resolved_llm = llm_client or OpenAICompatibleLLMClient(app_settings)
+        resolved_mcp = mcp_client or HTTPMCPClient(app_settings)
+        resolved_registry = registry or create_agent_registry(
+            settings=app_settings,
+            llm_client=resolved_llm,
+            mcp_client=resolved_mcp,
+        )
+
+        async with create_checkpointer(app_settings) as checkpointer:
+            compiled_graph = build_orchestrator_graph(
+                registry=resolved_registry,
+                llm_client=resolved_llm,
+                checkpointer=checkpointer,
+            )
+
+            app.state.settings = app_settings
+            app.state.registry = resolved_registry
+            app.state.graph = compiled_graph
+
+            logger.info("Agent Orchestrator ready | agents=%s", resolved_registry.list_names())
+            yield
+
+        logger.info("Agent Orchestrator shut down cleanly")
+
+    app = FastAPI(
+        title=app_settings.app_name,
+        version=app_settings.app_version,
+        description=(
+            "Extensible LangGraph multi-agent gateway that classifies incoming frontend prompts "
+            "and dispatches them to registered specialist agents."
+        ),
+        lifespan=lifespan,
+        docs_url="/docs",
+        redoc_url="/redoc",
+    )
+
+    # Enable CORS for future frontend integration
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=app_settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    register_exception_handlers(app)
+    app.include_router(api_router)
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,12 @@
+FROM ghcr.io/github/github-mcp-server:latest
+
+# V1 Read-Only + V2 DevOps tools configured on the official GitHub MCP image.
+# Note: V1 CodeAnalystAgent strictly enforces read-only tools (and sends X-MCP-Readonly: true).
+ENV GITHUB_TOOLS="get_file_contents,get_repository_tree,get_commit,search_code,create_or_update_file,push_files,create_branch,create_pull_request"
+
+# Expose Streamable HTTP port
+EXPOSE 8082
+
+# Start the server in Streamable HTTP mode on port 8082
+ENTRYPOINT ["/server/github-mcp-server"]
+CMD ["http", "--port", "8082", "--tools", "get_file_contents,get_repository_tree,get_commit,search_code,create_or_update_file,push_files,create_branch,create_pull_request"]

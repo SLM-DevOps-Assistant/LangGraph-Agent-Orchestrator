@@ -1,0 +1,55 @@
+services:
+  agent-orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agent_orchestrator
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      - LLM_BASE_URL=${LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+      - LLM_API_KEY=${LLM_API_KEY:-mock-key}
+      - LLM_MODEL=${LLM_MODEL:-deepseek-chat}
+      - CHECKPOINTER_BACKEND=redis
+      - REDIS_URL=redis://redis:6379
+      - MCP_SERVER_URL=http://github-mcp:8082
+      - MCP_GITHUB_TOKEN=${MCP_GITHUB_TOKEN:-}
+      - MCP_READONLY=${MCP_READONLY:-true}
+      - MAX_TOOL_CALLS_PER_RUN=${MAX_TOOL_CALLS_PER_RUN:-10}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      github-mcp:
+        condition: service_started
+    restart: unless-stopped
+
+  github-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    container_name: github_mcp_server
+    ports:
+      - "8082:8082"
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    container_name: orchestrator_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - orchestrator_redis_data:/data
+    restart: unless-stopped
+
+volumes:
+  orchestrator_redis_data:

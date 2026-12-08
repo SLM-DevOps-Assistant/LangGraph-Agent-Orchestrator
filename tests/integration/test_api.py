@@ -1,0 +1,143 @@
+"""End-to-end integration tests for the FastAPI gateway + compiled LangGraph orchestrator."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from app.config import Settings
+from app.main import create_app
+from tests.conftest import FakeLLMClient, FakeMCPClient
+
+
+def test_health_and_agent_catalog(test_settings: Settings) -> None:
+    app = create_app(
+        settings=test_settings,
+        llm_client=FakeLLMClient([]),
+        mcp_client=FakeMCPClient(),
+    )
+
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        h_body = health.json()
+        assert h_body["status"] == "ok"
+        assert "code_analyst" in h_body["registered_agents"]
+
+        catalog = client.get("/api/v1/agents")
+        assert catalog.status_code == 200
+        c_body = catalog.json()
+        assert c_body["count"] == 1
+        assert c_body["agents"][0]["name"] == "code_analyst"
+        assert set(c_body["agents"][0]["allowed_tools"]) == {
+            "get_repository_tree",
+            "get_file_contents",
+            "search_code",
+            "get_commit",
+        }
+
+
+def test_orchestrate_routes_to_code_analyst_and_executes_review(test_settings: Settings) -> None:
+    fake_llm = FakeLLMClient(
+        [
+            # 1. Supervisor router classification
+            AIMessage(
+                content='{"agent": "code_analyst", "reason": "User requested a GitHub repository code review."}'
+            ),
+            # 2. CodeAnalyst first pass -> inspects repo tree
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_tree_1",
+                        "name": "get_repository_tree",
+                        "args": {"owner": "octocat", "repo": "Hello-World", "recursive": True},
+                    }
+                ],
+            ),
+            # 3. CodeAnalyst second pass -> reads README.md
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_file_1",
+                        "name": "get_file_contents",
+                        "args": {"owner": "octocat", "repo": "Hello-World", "path": "README.md"},
+                    }
+                ],
+            ),
+            # 4. CodeAnalyst final review
+            AIMessage(content="## Overview\nSimple Hello-World repo. No critical issues found."),
+        ]
+    )
+    fake_mcp = FakeMCPClient(
+        outputs={
+            "get_repository_tree": '{"tree": [{"path": "README.md"}]}',
+            "get_file_contents": "### README\nHello World!",
+        }
+    )
+
+    app = create_app(settings=test_settings, llm_client=fake_llm, mcp_client=fake_mcp)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat",
+            json={
+                "thread_id": "thread-101",
+                "prompt": "Please review https://github.com/octocat/Hello-World",
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["thread_id"] == "thread-101"
+    assert body["selected_agent"] == "code_analyst"
+    assert body["tool_calls_made"] == 2
+    assert "No critical issues found" in body["response"]
+
+
+def test_orchestrate_falls_back_on_unmatched_prompt(test_settings: Settings) -> None:
+    fake_llm = FakeLLMClient(
+        [
+            AIMessage(
+                content='{"agent": "fallback", "reason": "Weather lookup is outside available agents."}'
+            )
+        ]
+    )
+    app = create_app(settings=test_settings, llm_client=fake_llm, mcp_client=FakeMCPClient())
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat",
+            json={
+                "thread_id": "thread-202",
+                "prompt": "What is the weather in Tokyo?",
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["selected_agent"] == "fallback"
+    assert body["tool_calls_made"] == 0
+    assert "code_analyst" in body["response"]
+
+
+def test_orchestrate_rejects_unknown_explicit_target_agent(test_settings: Settings) -> None:
+    app = create_app(
+        settings=test_settings,
+        llm_client=FakeLLMClient([]),
+        mcp_client=FakeMCPClient(),
+    )
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "thread_id": "thread-303",
+                "prompt": "Generate unit tests",
+                "target_agent": "test_generator",
+            },
+        )
+
+    assert resp.status_code == 404
+    assert resp.json()["error"] == "AgentNotFoundError"
