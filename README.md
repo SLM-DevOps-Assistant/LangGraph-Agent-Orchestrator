@@ -90,7 +90,6 @@ agent_orchestrator/
 │   ├── unit/                        # Registry, Router, CodeAnalyst, MCP client tests
 │   └── integration/                 # End-to-end FastAPI + LangGraph tests
 ├── Dockerfile
-├── docker-compose.yml
 ├── pyproject.toml
 ├── requirements.txt
 ├── requirements-dev.txt
@@ -115,8 +114,9 @@ pip install -r requirements-dev.txt
 python run.py --port 8000 --reload
 ```
 
-### 3. Run with Docker Compose (with Redis Checkpointer)
+### 3. Run Full Stack with Docker Compose (from Workspace Root)
 ```bash
+cd ..
 docker compose up --build
 ```
 
