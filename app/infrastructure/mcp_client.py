@@ -23,6 +23,37 @@ SANDBOX_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+DOCKERHUB_TOOLS: frozenset[str] = frozenset(
+    {
+        "dockerhub_search_images",
+        "dockerhub_get_repository",
+        "dockerhub_list_tags",
+    }
+)
+
+GITLAB_TOOLS: frozenset[str] = frozenset(
+    {
+        "gitlab_get_repository_tree",
+        "gitlab_get_file_contents",
+        "gitlab_search_code",
+        "gitlab_get_commit",
+        "gitlab_list_merge_requests",
+        "gitlab_get_merge_request",
+        "gitlab_list_issues",
+        "gitlab_get_issue",
+        "gitlab_create_issue",
+        "gitlab_list_pipelines",
+        "gitlab_list_pipeline_jobs",
+        "gitlab_get_job_log",
+        "gitlab_create_branch",
+        "gitlab_push_files",
+        "gitlab_create_or_update_file",
+        "gitlab_create_merge_request",
+    }
+)
+
+INTEGRATIONS_TOOLS: frozenset[str] = DOCKERHUB_TOOLS | GITLAB_TOOLS
+
 
 class MCPClientProtocol(Protocol):
     """Protocol for MCP tool execution clients."""
@@ -55,10 +86,12 @@ class HTTPMCPClient:
     def __init__(self, settings: Settings) -> None:
         self._github_base_url = settings.mcp_server_url.rstrip("/")
         self._sandbox_base_url = settings.sandbox_mcp_url.rstrip("/")
+        self._integrations_base_url = settings.integrations_mcp_url.rstrip("/")
         self._default_token = settings.mcp_github_token.strip()
         self._default_readonly = settings.mcp_readonly
         self._github_timeout = settings.mcp_timeout_seconds
         self._sandbox_timeout = settings.sandbox_mcp_timeout_seconds
+        self._integrations_timeout = settings.integrations_mcp_timeout_seconds
         self._request_ids = itertools.count(1)
 
     async def execute_tool(
@@ -77,6 +110,14 @@ class HTTPMCPClient:
 
         if tool_name in SANDBOX_TOOLS:
             return await self._execute_sandbox_tool(tool_name, arguments, auth_token=auth_token)
+
+        if tool_name in INTEGRATIONS_TOOLS:
+            return await self._execute_integrations_tool(
+                tool_name,
+                arguments,
+                auth_token=auth_token,
+                readonly=readonly,
+            )
 
         payload = {
             "jsonrpc": "2.0",
@@ -139,6 +180,42 @@ class HTTPMCPClient:
         except Exception as exc:
             logger.error("Sandbox MCP connection error: %s", exc, exc_info=True)
             raise UpstreamServiceError("Sandbox MCP", str(exc)) from exc
+
+        result = data.get("result", data)
+        return json.dumps(result, indent=2)
+
+    async def _execute_integrations_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        auth_token: str | None = None,
+        readonly: bool = True,
+    ) -> str:
+        """Dispatch GitLab or public read-only Docker Hub calls to Integrations MCP."""
+        url = f"{self._integrations_base_url}/tools/execute"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if readonly:
+            headers["X-MCP-Readonly"] = "true"
+        # NEVER forward any auth token to Docker Hub (strictly public read-only policy)
+        if tool_name in GITLAB_TOOLS and auth_token and auth_token.strip():
+            headers["Authorization"] = f"Bearer {auth_token.strip()}"
+
+        payload = {"name": tool_name, "arguments": arguments}
+        logger.info("Integrations MCP call -> %s | tool=%s", url, tool_name)
+
+        try:
+            async with httpx.AsyncClient(timeout=self._integrations_timeout) as client:
+                response = await client.post(url, json=payload, headers=headers)
+                response.raise_for_status()
+                data = response.json()
+        except httpx.HTTPStatusError as exc:
+            detail = f"HTTP {exc.response.status_code}: {exc.response.text}"
+            logger.error("Integrations MCP call failed: %s", detail)
+            raise UpstreamServiceError("Integrations MCP", detail) from exc
+        except Exception as exc:
+            logger.error("Integrations MCP connection error: %s", exc, exc_info=True)
+            raise UpstreamServiceError("Integrations MCP", str(exc)) from exc
 
         result = data.get("result", data)
         return json.dumps(result, indent=2)

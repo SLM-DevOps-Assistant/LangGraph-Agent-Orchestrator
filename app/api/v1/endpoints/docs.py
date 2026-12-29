@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
+from app.agents.artifacts import extract_github_url
 from app.agents.documentation.tools import (
     CREATE_BRANCH,
     CREATE_OR_UPDATE_FILE,
@@ -15,7 +17,13 @@ from app.agents.documentation.tools import (
     DOCUMENTATION_ALLOWED_TOOLS,
     is_allowed_doc_path,
 )
-from app.agents.shared_tools import GET_FILE_CONTENTS
+from app.agents.shared_tools import (
+    GET_FILE_CONTENTS,
+    GITLAB_CREATE_BRANCH,
+    GITLAB_CREATE_MERGE_REQUEST,
+    GITLAB_CREATE_OR_UPDATE_FILE,
+)
+from app.api.v1.endpoints.auth import gitlab_token_key
 from app.core.logging import get_logger
 
 logger = get_logger("api.v1.docs")
@@ -29,7 +37,8 @@ class CommitDocRequest(BaseModel):
     """Payload submitted when the user clicks 'Commit to GitHub' on a README preview card."""
 
     user_id: str = Field(..., min_length=1, max_length=128)
-    owner: str = Field(..., min_length=1, max_length=100)
+    provider: Literal["github", "gitlab"] = Field(default="github")
+    owner: str = Field(..., min_length=1, max_length=200)
     repo: str = Field(..., min_length=1, max_length=100)
     path: str = Field(default="README.md", min_length=1, max_length=256)
     content: str = Field(..., min_length=1)
@@ -106,16 +115,88 @@ async def commit_document(body: CommitDocRequest, request: Request) -> CommitDoc
     mcp_client = request.app.state.mcp_client
     allowed = set(DOCUMENTATION_ALLOWED_TOOLS)
 
-    record = await token_store.get_token(body.user_id)
+    token_key = gitlab_token_key(body.user_id) if body.provider == "gitlab" else body.user_id
+    record = await token_store.get_token(token_key)
     if record is None:
+        provider_label = "GitLab" if body.provider == "gitlab" else "GitHub"
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="GitHub OAuth connection required to commit files. Click 'Connect GitHub' first.",
+            detail=f"{provider_label} OAuth connection required to commit files. Click 'Connect {provider_label}' first.",
         )
 
     token = record.access_token
     target_branch = body.branch.strip()
     base_branch = body.base_branch.strip()
+
+    if body.provider == "gitlab":
+        project_path = f"{body.owner.strip('/')}/{body.repo.strip('/')}"
+        if body.create_new_branch and target_branch != base_branch:
+            try:
+                await mcp_client.execute_tool(
+                    GITLAB_CREATE_BRANCH,
+                    {"project_path": project_path, "branch": target_branch, "ref": base_branch},
+                    allowed_tools=allowed,
+                    agent_name="documentation_agent",
+                    auth_token=token,
+                    readonly=False,
+                )
+            except Exception as exc:
+                logger.warning("GitLab branch creation note for %s: %s", target_branch, exc)
+
+        commit_raw = await mcp_client.execute_tool(
+            GITLAB_CREATE_OR_UPDATE_FILE,
+            {
+                "project_path": project_path,
+                "file_path": body.path,
+                "content": body.content,
+                "commit_message": body.commit_message,
+                "branch": target_branch,
+            },
+            allowed_tools=allowed,
+            agent_name="documentation_agent",
+            auth_token=token,
+            readonly=False,
+        )
+        if '"status": "error"' in commit_raw:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=commit_raw)
+
+        commit_url = extract_github_url(commit_raw)
+        pr_url: str | None = None
+        if body.open_pr and target_branch != base_branch:
+            try:
+                mr_raw = await mcp_client.execute_tool(
+                    GITLAB_CREATE_MERGE_REQUEST,
+                    {
+                        "project_path": project_path,
+                        "source_branch": target_branch,
+                        "target_branch": base_branch,
+                        "title": body.commit_message,
+                        "description": f"Automated documentation update for `{body.path}` via Documentation Agent.",
+                    },
+                    allowed_tools=allowed,
+                    agent_name="documentation_agent",
+                    auth_token=token,
+                    readonly=False,
+                )
+                if '"status": "error"' not in mr_raw:
+                    pr_url = extract_github_url(mr_raw)
+            except Exception as exc:
+                logger.warning("GitLab MR creation skipped/failed: %s", exc)
+
+        return CommitDocResponse(
+            committed=True,
+            owner=body.owner,
+            repo=body.repo,
+            path=body.path,
+            branch=target_branch,
+            commit_url=commit_url,
+            pr_url=pr_url,
+            message=(
+                f"Committed `{body.path}` to `{target_branch}` and opened a Merge Request."
+                if pr_url
+                else f"Committed `{body.path}` to `{target_branch}`."
+            ),
+        )
 
     # 1. Create new branch if requested and different from base branch
     if body.create_new_branch and target_branch != base_branch:

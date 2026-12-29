@@ -6,14 +6,42 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from app.agents.shared_tools import (
+    DOCKERHUB_GET_REPOSITORY,
+    DOCKERHUB_LIST_TAGS,
+    DOCKERHUB_PUBLIC_TOOLS,
+    DOCKERHUB_SEARCH_IMAGES,
     GET_COMMIT,
     GET_FILE_CONTENTS,
     GET_REPOSITORY_TREE,
+    GITHUB_ISSUE_READ_TOOLS,
     GITHUB_PR_READ_TOOLS,
     GITHUB_REPO_READ_TOOLS,
+    GITLAB_CI_READ_TOOLS,
+    GITLAB_CREATE_BRANCH,
+    GITLAB_CREATE_MERGE_REQUEST,
+    GITLAB_CREATE_OR_UPDATE_FILE,
+    GITLAB_GET_COMMIT,
+    GITLAB_GET_FILE_CONTENTS,
+    GITLAB_GET_ISSUE,
+    GITLAB_GET_JOB_LOG,
+    GITLAB_GET_MERGE_REQUEST,
+    GITLAB_GET_REPOSITORY_TREE,
+    GITLAB_ISSUE_READ_TOOLS,
+    GITLAB_LIST_ISSUES,
+    GITLAB_LIST_MERGE_REQUESTS,
+    GITLAB_LIST_PIPELINE_JOBS,
+    GITLAB_LIST_PIPELINES,
+    GITLAB_MR_READ_TOOLS,
+    GITLAB_PUSH_FILES,
+    GITLAB_REPO_READ_TOOLS,
+    GITLAB_SEARCH_CODE,
+    GITLAB_WRITE_TOOL_SCHEMAS,
+    ISSUE_READ,
+    LIST_ISSUES,
     LIST_PULL_REQUESTS,
     PULL_REQUEST_READ,
     SEARCH_CODE,
+    VCSProvider,
 )
 
 ACTIONS_LIST = "actions_list"
@@ -26,7 +54,16 @@ CREATE_OR_UPDATE_FILE = "create_or_update_file"
 CREATE_PULL_REQUEST = "create_pull_request"
 
 DEVOPS_WRITE_TOOLS: frozenset[str] = frozenset(
-    {CREATE_BRANCH, PUSH_FILES, CREATE_OR_UPDATE_FILE, CREATE_PULL_REQUEST}
+    {
+        CREATE_BRANCH,
+        PUSH_FILES,
+        CREATE_OR_UPDATE_FILE,
+        CREATE_PULL_REQUEST,
+        GITLAB_CREATE_BRANCH,
+        GITLAB_PUSH_FILES,
+        GITLAB_CREATE_OR_UPDATE_FILE,
+        GITLAB_CREATE_MERGE_REQUEST,
+    }
 )
 
 DEVOPS_ALLOWED_TOOLS: tuple[str, ...] = (
@@ -36,13 +73,33 @@ DEVOPS_ALLOWED_TOOLS: tuple[str, ...] = (
     GET_COMMIT,
     LIST_PULL_REQUESTS,
     PULL_REQUEST_READ,
+    LIST_ISSUES,
+    ISSUE_READ,
     ACTIONS_LIST,
     GET_JOB_LOGS,
+    GITLAB_GET_REPOSITORY_TREE,
+    GITLAB_GET_FILE_CONTENTS,
+    GITLAB_SEARCH_CODE,
+    GITLAB_GET_COMMIT,
+    GITLAB_LIST_MERGE_REQUESTS,
+    GITLAB_GET_MERGE_REQUEST,
+    GITLAB_LIST_ISSUES,
+    GITLAB_GET_ISSUE,
+    GITLAB_LIST_PIPELINES,
+    GITLAB_LIST_PIPELINE_JOBS,
+    GITLAB_GET_JOB_LOG,
+    DOCKERHUB_SEARCH_IMAGES,
+    DOCKERHUB_GET_REPOSITORY,
+    DOCKERHUB_LIST_TAGS,
     VALIDATE_DEVOPS_CONFIGS,
     CREATE_BRANCH,
     PUSH_FILES,
     CREATE_OR_UPDATE_FILE,
     CREATE_PULL_REQUEST,
+    GITLAB_CREATE_BRANCH,
+    GITLAB_PUSH_FILES,
+    GITLAB_CREATE_OR_UPDATE_FILE,
+    GITLAB_CREATE_MERGE_REQUEST,
 )
 
 _ALLOWED_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
@@ -50,6 +107,7 @@ _DEVOPS_DIRS = {"k8s", "kubernetes", "deploy", "deployment", "infra", "helm", "o
 _DEVOPS_EXACT_NAMES = {
     "dockerfile",
     ".dockerignore",
+    ".gitlab-ci.yml",
     "docker-compose.yml",
     "docker-compose.yaml",
     "compose.yml",
@@ -109,6 +167,8 @@ def is_allowed_devops_path(file_path: str) -> bool:
 DEVOPS_TOOLS: list[dict[str, Any]] = [
     *GITHUB_REPO_READ_TOOLS,
     *GITHUB_PR_READ_TOOLS,
+    *GITHUB_ISSUE_READ_TOOLS,
+    *DOCKERHUB_PUBLIC_TOOLS,
     {
         "type": "function",
         "function": {
@@ -314,3 +374,21 @@ DEVOPS_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+_VALIDATE_SCHEMA = next(
+    t for t in DEVOPS_TOOLS if t["function"]["name"] == VALIDATE_DEVOPS_CONFIGS
+)
+DEVOPS_GITLAB_TOOLS: list[dict[str, Any]] = [
+    *GITLAB_REPO_READ_TOOLS,
+    *GITLAB_MR_READ_TOOLS,
+    *GITLAB_ISSUE_READ_TOOLS,
+    *GITLAB_CI_READ_TOOLS,
+    *DOCKERHUB_PUBLIC_TOOLS,
+    _VALIDATE_SCHEMA,
+    *GITLAB_WRITE_TOOL_SCHEMAS,
+]
+
+
+def get_devops_tools(provider: VCSProvider) -> list[dict[str, Any]]:
+    """Return provider-scoped DevOps tools (GitHub or GitLab) plus public Docker Hub tools."""
+    return DEVOPS_GITLAB_TOOLS if provider == "gitlab" else DEVOPS_TOOLS

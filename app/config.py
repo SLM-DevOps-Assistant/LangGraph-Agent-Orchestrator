@@ -75,6 +75,26 @@ class Settings(BaseSettings):
     )
     sandbox_mcp_timeout_seconds: float = Field(default=210.0, gt=0)
 
+    # Integrations MCP Server (GitLab parity + Public Read-Only Docker Hub on port 8084)
+    integrations_mcp_url: str = Field(
+        default="http://localhost:8084",
+        description="Base URL of the integrations_mcp container for GitLab and Docker Hub.",
+    )
+    integrations_mcp_timeout_seconds: float = Field(default=45.0, gt=0)
+
+    # GitLab OAuth App Configuration (enables per-user GitLab private repo & write access)
+    gitlab_base_url: str = Field(default="https://gitlab.com")
+    gitlab_oauth_client_id: str = Field(default="")
+    gitlab_oauth_client_secret: str = Field(default="")
+    gitlab_oauth_callback_url: str = Field(
+        default="http://localhost:8000/api/v1/auth/gitlab/callback",
+        description="Callback URL registered in your GitLab OAuth Application settings.",
+    )
+    gitlab_oauth_scopes: str = Field(
+        default="api read_user read_repository write_repository",
+        description="OAuth scopes requested during GitLab authorization.",
+    )
+
     # GitHub OAuth App Configuration (enables private repository access per user)
     github_oauth_client_id: str = Field(default="")
     github_oauth_client_secret: str = Field(default="")
@@ -110,6 +130,13 @@ class Settings(BaseSettings):
         """Return True when both GitHub OAuth Client ID and Secret are set."""
         return bool(
             self.github_oauth_client_id.strip() and self.github_oauth_client_secret.strip()
+        )
+
+    @property
+    def gitlab_oauth_configured(self) -> bool:
+        """Return True when both GitLab OAuth Client ID and Secret are set."""
+        return bool(
+            self.gitlab_oauth_client_id.strip() and self.gitlab_oauth_client_secret.strip()
         )
 
 

@@ -21,12 +21,18 @@ from app.agents.devops.tools import (
     CREATE_OR_UPDATE_FILE,
     CREATE_PULL_REQUEST,
     DEVOPS_ALLOWED_TOOLS,
-    DEVOPS_TOOLS,
     DEVOPS_WRITE_TOOLS,
     PUSH_FILES,
+    get_devops_tools,
     is_allowed_devops_path,
 )
-from app.agents.shared_tools import GET_FILE_CONTENTS
+from app.agents.shared_tools import (
+    GET_FILE_CONTENTS,
+    GITLAB_CREATE_OR_UPDATE_FILE,
+    GITLAB_PUSH_FILES,
+    detect_vcs_provider,
+    resolve_provider_token,
+)
 from app.core.errors import ToolPermissionError
 from app.core.logging import get_logger
 from app.graph.state import OrchestratorState
@@ -120,7 +126,10 @@ class DevOpsAgent(BaseAgent):
 
     async def _reason_node(self, state: OrchestratorState) -> dict[str, Any]:
         tool_calls_so_far = state.get("tool_call_count", 0)
-        tools_available = DEVOPS_TOOLS if tool_calls_so_far < self._max_tool_calls else None
+        provider = detect_vcs_provider(state["messages"])
+        tools_available = (
+            get_devops_tools(provider) if tool_calls_so_far < self._max_tool_calls else None
+        )
 
         history = serialize_messages_for_openai(
             system_prompt=DEVOPS_SYSTEM_PROMPT,
@@ -165,18 +174,8 @@ class DevOpsAgent(BaseAgent):
         return delta
 
     async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
-        metadata = state.get("metadata") or {}
-        explicit_token = metadata.get("github_token")
-        if isinstance(explicit_token, str) and explicit_token.strip():
-            return explicit_token.strip(), True
-
-        user_id = metadata.get("user_id")
-        if user_id and self._token_store is not None:
-            record = await self._token_store.get_token(str(user_id))
-            if record is not None:
-                return record.access_token, True
-
-        return None, False
+        provider = detect_vcs_provider(state["messages"])
+        return await resolve_provider_token(state, self._token_store, provider)
 
     async def _tool_node(self, state: OrchestratorState) -> dict[str, Any]:
         last_message = state["messages"][-1]
@@ -286,7 +285,7 @@ class DevOpsAgent(BaseAgent):
                     [],
                 )
 
-            if tool_name == PUSH_FILES:
+            if tool_name in {PUSH_FILES, GITLAB_PUSH_FILES}:
                 files = tool_args.get("files")
                 if not isinstance(files, list) or not files:
                     return ("ValidationError: `files` must be a non-empty list.", False, [])
@@ -296,12 +295,12 @@ class DevOpsAgent(BaseAgent):
                         return (
                             f"PermissionError: DevOpsAgent may only write DevOps/CI/Deployment "
                             f"files (Dockerfile*, docker-compose*.yml, .github/workflows/*.yml, "
-                            f"k8s/**, deploy/**, .env.example). Refused path: '{path}'.",
+                            f".gitlab-ci.yml, k8s/**, deploy/**, .env.example). Refused path: '{path}'.",
                             False,
                             [],
                         )
-            elif tool_name == CREATE_OR_UPDATE_FILE:
-                target_path = str(tool_args.get("path") or "").strip()
+            elif tool_name in {CREATE_OR_UPDATE_FILE, GITLAB_CREATE_OR_UPDATE_FILE}:
+                target_path = str(tool_args.get("path") or tool_args.get("file_path") or "").strip()
                 if not is_allowed_devops_path(target_path):
                     return (
                         f"PermissionError: DevOpsAgent may only write DevOps/CI/Deployment files. "
@@ -309,7 +308,12 @@ class DevOpsAgent(BaseAgent):
                         False,
                         [],
                     )
-                if not tool_args.get("sha") and tool_args.get("owner") and tool_args.get("repo"):
+                if (
+                    tool_name == CREATE_OR_UPDATE_FILE
+                    and not tool_args.get("sha")
+                    and tool_args.get("owner")
+                    and tool_args.get("repo")
+                ):
                     detected_sha = await self._lookup_existing_sha(
                         owner=str(tool_args["owner"]),
                         repo=str(tool_args["repo"]),

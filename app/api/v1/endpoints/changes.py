@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.agents.artifacts import extract_github_url
 from app.agents.devops.tools import is_allowed_devops_path
+from app.agents.shared_tools import (
+    GITLAB_CREATE_BRANCH,
+    GITLAB_CREATE_MERGE_REQUEST,
+    GITLAB_PUSH_FILES,
+)
 from app.agents.test_debugger.tools import (
     CREATE_BRANCH,
     CREATE_PULL_REQUEST,
@@ -14,6 +21,7 @@ from app.agents.test_debugger.tools import (
     TEST_DEBUG_ALLOWED_TOOLS,
     is_allowed_code_or_test_path,
 )
+from app.api.v1.endpoints.auth import gitlab_token_key
 from app.core.logging import get_logger
 
 logger = get_logger("api.v1.changes")
@@ -31,7 +39,8 @@ class CommitChangesRequest(BaseModel):
     """Payload submitted when committing one or more verified code/test files in one PR."""
 
     user_id: str = Field(..., min_length=1, max_length=128)
-    owner: str = Field(..., min_length=1, max_length=100)
+    provider: Literal["github", "gitlab"] = Field(default="github")
+    owner: str = Field(..., min_length=1, max_length=200)
     repo: str = Field(..., min_length=1, max_length=100)
     files: list[CommitFileItem] = Field(..., min_length=1, max_length=25)
     branch: str = Field(default="test/add-tests-and-fixes", min_length=1, max_length=128)
@@ -105,16 +114,91 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
     mcp_client = request.app.state.mcp_client
     allowed = set(TEST_DEBUG_ALLOWED_TOOLS)
 
-    record = await token_store.get_token(body.user_id)
+    token_key = gitlab_token_key(body.user_id) if body.provider == "gitlab" else body.user_id
+    record = await token_store.get_token(token_key)
     if record is None:
+        provider_label = "GitLab" if body.provider == "gitlab" else "GitHub"
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="GitHub OAuth connection required to commit files. Click 'Connect GitHub' first.",
+            detail=f"{provider_label} OAuth connection required to commit files. Click 'Connect {provider_label}' first.",
         )
 
     token = record.access_token
     target_branch = body.branch.strip()
     base_branch = body.base_branch.strip()
+    project_path = f"{body.owner.strip('/')}/{body.repo.strip('/')}"
+
+    if body.provider == "gitlab":
+        if body.create_new_branch and target_branch != base_branch:
+            try:
+                await mcp_client.execute_tool(
+                    GITLAB_CREATE_BRANCH,
+                    {"project_path": project_path, "branch": target_branch, "ref": base_branch},
+                    allowed_tools=allowed,
+                    agent_name="test_debug_agent",
+                    auth_token=token,
+                    readonly=False,
+                )
+            except Exception as exc:
+                logger.warning("GitLab branch creation note for %s: %s", target_branch, exc)
+
+        push_raw = await mcp_client.execute_tool(
+            GITLAB_PUSH_FILES,
+            {
+                "project_path": project_path,
+                "branch": target_branch,
+                "commit_message": body.commit_message,
+                "files": [{"path": f.path.strip(), "content": f.content} for f in body.files],
+            },
+            allowed_tools=allowed,
+            agent_name="test_debug_agent",
+            auth_token=token,
+            readonly=False,
+        )
+        if '"status": "error"' in push_raw:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=push_raw)
+
+        commit_url = extract_github_url(push_raw)
+        committed_paths = [f.path.strip() for f in body.files]
+        pr_url: str | None = None
+        if body.open_pr and target_branch != base_branch:
+            files_bullet = "\n".join(f"- `{p}`" for p in committed_paths)
+            pr_body = body.pr_body or f"Verified changes submitted via SLM DevOps Assistant:\n\n{files_bullet}"
+            try:
+                mr_raw = await mcp_client.execute_tool(
+                    GITLAB_CREATE_MERGE_REQUEST,
+                    {
+                        "project_path": project_path,
+                        "source_branch": target_branch,
+                        "target_branch": base_branch,
+                        "title": body.pr_title or body.commit_message,
+                        "description": pr_body,
+                    },
+                    allowed_tools=allowed,
+                    agent_name="test_debug_agent",
+                    auth_token=token,
+                    readonly=False,
+                )
+                if '"status": "error"' not in mr_raw:
+                    pr_url = extract_github_url(mr_raw)
+            except Exception as exc:
+                logger.warning("GitLab MR creation skipped/failed: %s", exc)
+
+        file_summary = f"`{committed_paths[0]}`" if len(committed_paths) == 1 else f"{len(committed_paths)} files"
+        return CommitChangesResponse(
+            committed=True,
+            owner=body.owner,
+            repo=body.repo,
+            branch=target_branch,
+            files_committed=committed_paths,
+            commit_url=commit_url,
+            pr_url=pr_url,
+            message=(
+                f"Committed {file_summary} to `{target_branch}` and opened a Merge Request."
+                if pr_url
+                else f"Committed {file_summary} to `{target_branch}`."
+            ),
+        )
 
     # 1. Create new branch from base_branch if requested
     if body.create_new_branch and target_branch != base_branch:

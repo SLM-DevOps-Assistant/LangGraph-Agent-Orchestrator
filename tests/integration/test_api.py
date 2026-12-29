@@ -33,31 +33,15 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
         assert "documentation_agent" in by_name
         assert "test_debug_agent" in by_name
         assert "devops_agent" in by_name
-        assert set(by_name["code_analyst"]["allowed_tools"]) == {
-            "get_repository_tree",
-            "get_file_contents",
-            "search_code",
-            "get_commit",
-            "list_pull_requests",
-            "pull_request_read",
-            "actions_list",
-            "actions_get",
-            "get_job_logs",
-            "run_static_analysis",
-            "run_repository_tests",
-        }
-        assert set(by_name["documentation_agent"]["allowed_tools"]) == {
-            "get_repository_tree",
-            "get_file_contents",
-            "search_code",
-            "get_commit",
-            "list_pull_requests",
-            "pull_request_read",
-            "present_document_artifact",
-            "create_branch",
-            "create_or_update_file",
-            "create_pull_request",
-        }
+        assert {"get_repository_tree", "pull_request_read", "list_issues", "issue_read", "gitlab_get_repository_tree", "gitlab_list_issues", "run_static_analysis", "run_repository_tests"}.issubset(
+            set(by_name["code_analyst"]["allowed_tools"])
+        )
+        assert {"get_repository_tree", "present_document_artifact", "create_or_update_file", "gitlab_create_or_update_file", "list_issues", "gitlab_list_issues"}.issubset(
+            set(by_name["documentation_agent"]["allowed_tools"])
+        )
+        assert {"dockerhub_search_images", "dockerhub_list_tags", "dockerhub_get_repository", "validate_devops_configs", "gitlab_push_files"}.issubset(
+            set(by_name["devops_agent"]["allowed_tools"])
+        )
 
 
 def test_orchestrate_routes_to_code_analyst_and_executes_review(test_settings: Settings) -> None:

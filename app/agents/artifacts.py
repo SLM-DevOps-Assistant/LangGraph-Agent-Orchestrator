@@ -7,7 +7,7 @@ import re
 from pathlib import PurePosixPath
 from typing import Any
 
-_URL_PATTERN = re.compile(r"https://github\.com/[^\s\"'<>)}\]]+")
+_URL_PATTERN = re.compile(r"https://(?:github|gitlab)\.com/[^\s\"'<>)}\]]+")
 _ARTIFACT_TAG_RE = re.compile(
     r"<document_artifact\b([^>]*)>(.*?)</document_artifact>",
     re.DOTALL | re.IGNORECASE,
@@ -97,6 +97,7 @@ def extract_inline_artifacts(
         language = attrs.get("language", "").strip().lower() or infer_language_from_filename(
             filename
         )
+        provider = attrs.get("provider", "").strip().lower() or "github"
         artifact_id = f"{owner}/{repo}/{filename}" if owner and repo else filename
         artifacts.append(
             {
@@ -107,6 +108,7 @@ def extract_inline_artifacts(
                 "owner": owner,
                 "repo": repo,
                 "branch": branch,
+                "provider": provider,
                 "committed": False,
             }
         )
@@ -123,13 +125,15 @@ def extract_inline_artifacts(
 
 
 def extract_github_url(text: str) -> str | None:
-    """Extract a commit or pull request `https://github.com/...` URL from an MCP tool response."""
+    """Extract a GitHub or GitLab commit/PR/MR URL from an MCP tool response."""
     try:
         data = json.loads(text)
         if isinstance(data, dict):
-            for key in ("html_url", "url"):
+            for key in ("html_url", "web_url", "url"):
                 val = data.get(key)
-                if isinstance(val, str) and val.startswith("https://github.com/"):
+                if isinstance(val, str) and (
+                    val.startswith("https://github.com/") or val.startswith("https://gitlab.com/")
+                ):
                     return val
             commit = data.get("commit")
             if isinstance(commit, dict) and isinstance(commit.get("html_url"), str):

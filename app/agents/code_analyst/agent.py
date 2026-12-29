@@ -12,8 +12,9 @@ from app.agents.base import AgentMetadata, BaseAgent
 from app.agents.code_analyst.prompts import CODE_ANALYST_SYSTEM_PROMPT
 from app.agents.code_analyst.tools import (
     CODE_ANALYST_ALLOWED_TOOLS,
-    CODE_ANALYST_TOOLS,
+    get_code_analyst_tools,
 )
+from app.agents.shared_tools import detect_vcs_provider, resolve_provider_token
 from app.core.errors import ToolPermissionError
 from app.core.logging import get_logger
 from app.graph.state import OrchestratorState
@@ -109,10 +110,11 @@ class CodeAnalystAgent(BaseAgent):
         return builder.compile()
 
     async def _reason_node(self, state: OrchestratorState) -> dict[str, Any]:
-        """Call the SLM/LLM with conversation history and Code Analyst tools."""
+        """Call the SLM/LLM with conversation history and provider-scoped Code Analyst tools."""
         tool_calls_so_far = state.get("tool_call_count", 0)
+        provider = detect_vcs_provider(state["messages"])
         tools_available = (
-            CODE_ANALYST_TOOLS if tool_calls_so_far < self._max_tool_calls else None
+            get_code_analyst_tools(provider) if tool_calls_so_far < self._max_tool_calls else None
         )
 
         history = serialize_messages_for_openai(
@@ -150,22 +152,9 @@ class CodeAnalystAgent(BaseAgent):
         }
 
     async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
-        """
-        Resolve the end-user's GitHub OAuth token at execution time so raw credentials are
-        never stored inside LangGraph checkpoints.
-        """
-        metadata = state.get("metadata") or {}
-        explicit_token = metadata.get("github_token")
-        if isinstance(explicit_token, str) and explicit_token.strip():
-            return explicit_token.strip(), True
-
-        user_id = metadata.get("user_id")
-        if user_id and self._token_store is not None:
-            record = await self._token_store.get_token(str(user_id))
-            if record is not None:
-                return record.access_token, True
-
-        return None, False
+        """Resolve per-user OAuth token for the active VCS provider (GitHub or GitLab)."""
+        provider = detect_vcs_provider(state["messages"])
+        return await resolve_provider_token(state, self._token_store, provider)
 
     async def _tool_node(self, state: OrchestratorState) -> dict[str, Any]:
         """Execute read-only/analysis tool calls concurrently within the per-run call budget."""

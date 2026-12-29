@@ -19,7 +19,10 @@ logger = get_logger("graph.router_node")
 
 FALLBACK_ROUTE = "fallback"
 
-_GITHUB_URL_PATTERN = re.compile(r"https?://(?:www\.)?github\.com/[\w.\-]+/[\w.\-]+", re.IGNORECASE)
+_GITHUB_URL_PATTERN = re.compile(
+    r"https?://(?:www\.)?(?:github\.com|gitlab\.com)/[\w.\-]+/[\w.\-]+",
+    re.IGNORECASE,
+)
 _CODE_REVIEW_KEYWORDS = (
     "review",
     "analyze",
@@ -65,11 +68,16 @@ _DEVOPS_KEYWORDS = (
     "dockerfile",
     "docker-compose",
     "docker compose",
+    "docker hub",
+    "dockerhub",
+    "docker image",
     "containerize",
     "dockerize",
     "ci/cd",
     "ci pipeline",
     "github actions workflow",
+    "gitlab ci",
+    ".gitlab-ci",
     "create a workflow",
     "generate a workflow",
     "harden",
@@ -233,9 +241,15 @@ def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[st
     has_repo_context = bool(
         _GITHUB_URL_PATTERN.search(user_prompt)
         or "github" in lower
+        or "gitlab" in lower
+        or "docker hub" in lower
+        or "dockerhub" in lower
         or "repo" in lower
         or "pr " in lower
+        or "mr " in lower
         or "pull request" in lower
+        or "merge request" in lower
+        or "issue" in lower
         or "dockerfile" in lower
         or "docker-compose" in lower
         or "code" in lower
