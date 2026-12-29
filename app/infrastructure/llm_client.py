@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Protocol
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -13,6 +14,21 @@ from app.core.errors import UpstreamServiceError
 from app.core.logging import get_logger
 
 logger = get_logger("infrastructure.llm_client")
+
+_LEAKED_TOOL_MARKUP_RE = re.compile(
+    r"<\s*[|｜]\s*DSML\s*[|｜]|<function_calls>|<tool_call>",
+    re.IGNORECASE,
+)
+_STRIP_DSML_BLOCK_RE = re.compile(
+    r"<\s*[|｜]\s*DSML\s*[|｜].*",
+    re.DOTALL | re.IGNORECASE,
+)
+
+FINAL_SYNTHESIS_DIRECTIVE = (
+    "Tool call budget has been reached. Do NOT invoke any more tools and do NOT output "
+    "any DSML, XML, or JSON tool-call syntax. Provide your complete, well-structured final "
+    "Markdown answer now using all the information already collected."
+)
 
 
 class LLMClientProtocol(Protocol):
@@ -97,8 +113,37 @@ class OpenAICompatibleLLMClient:
                 }
             )
 
+        content = choice.content or ""
+
+        # Guard against SLMs/DeepSeek leaking raw `<｜DSML｜...>` tool-call markup into plain text
+        # when tools are disabled (e.g., after exhausting the per-run tool budget).
+        if not parsed_tool_calls and _LEAKED_TOOL_MARKUP_RE.search(content):
+            logger.warning(
+                "LLM leaked raw tool-call markup into text response; retrying final synthesis without tools."
+            )
+            recovery_messages = [
+                *messages,
+                {"role": "user", "content": FINAL_SYNTHESIS_DIRECTIVE},
+            ]
+            recovery_kwargs: dict[str, Any] = {
+                "model": self._settings.llm_model,
+                "messages": recovery_messages,
+                "temperature": self._settings.llm_temperature if temperature is None else temperature,
+                "max_tokens": self._settings.llm_max_tokens,
+            }
+            try:
+                rec_resp = await self._client.chat.completions.create(**recovery_kwargs)
+                rec_content = rec_resp.choices[0].message.content or ""
+                if rec_content and not _LEAKED_TOOL_MARKUP_RE.search(rec_content):
+                    content = rec_content
+                else:
+                    content = _STRIP_DSML_BLOCK_RE.sub("", rec_content or content).strip()
+            except Exception as exc:
+                logger.warning("DSML recovery call failed (%s); stripping raw markup.", exc)
+                content = _STRIP_DSML_BLOCK_RE.sub("", content).strip()
+
         return AIMessage(
-            content=choice.content or "",
+            content=content,
             tool_calls=parsed_tool_calls,
         )
 

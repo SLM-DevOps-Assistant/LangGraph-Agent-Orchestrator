@@ -31,7 +31,11 @@ from app.agents.shared_tools import (
 from app.core.errors import ToolPermissionError
 from app.core.logging import get_logger
 from app.graph.state import OrchestratorState
-from app.infrastructure.llm_client import LLMClientProtocol, serialize_messages_for_openai
+from app.infrastructure.llm_client import (
+    FINAL_SYNTHESIS_DIRECTIVE,
+    LLMClientProtocol,
+    serialize_messages_for_openai,
+)
 from app.infrastructure.mcp_client import MCPClientProtocol
 from app.infrastructure.token_store import TokenStoreProtocol
 
@@ -130,6 +134,8 @@ class DocumentationAgent(BaseAgent):
             system_prompt=DOCUMENTATION_SYSTEM_PROMPT,
             messages=state["messages"],
         )
+        if tools_available is None:
+            history.append({"role": "user", "content": FINAL_SYNTHESIS_DIRECTIVE})
 
         logger.info(
             "documentation_agent: reasoning | messages=%d | tool_calls_so_far=%d/%d",

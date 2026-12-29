@@ -117,7 +117,7 @@ class Settings(BaseSettings):
     )
 
     # Safety Guardrails
-    max_tool_calls_per_run: int = Field(default=12, ge=1, le=30)
+    max_tool_calls_per_run: int = Field(default=16, ge=1, le=30)
 
     @property
     def cors_origin_list(self) -> list[str]:
