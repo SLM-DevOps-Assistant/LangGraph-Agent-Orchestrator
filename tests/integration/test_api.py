@@ -27,11 +27,12 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
         catalog = client.get("/api/v1/agents")
         assert catalog.status_code == 200
         c_body = catalog.json()
-        assert c_body["count"] == 3
+        assert c_body["count"] == 4
         by_name = {agent["name"]: agent for agent in c_body["agents"]}
         assert "code_analyst" in by_name
         assert "documentation_agent" in by_name
         assert "test_debug_agent" in by_name
+        assert "devops_agent" in by_name
         assert set(by_name["code_analyst"]["allowed_tools"]) == {
             "get_repository_tree",
             "get_file_contents",
@@ -403,3 +404,26 @@ def test_changes_commit_endpoint_pushes_multiple_files_atomically(test_settings:
     push_call = next(c for c in fake_mcp.calls if c["tool_name"] == "push_files")
     assert push_call["readonly"] is False
     assert len(push_call["arguments"]["files"]) == 2
+
+    # 4. Allows DevOps workflow files ONLY when explicit allow_workflows=True is provided
+    with TestClient(app) as client:
+        ok_wf = client.post(
+            "/api/v1/changes/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "branch": "devops/add-ci",
+                "base_branch": "main",
+                "create_new_branch": True,
+                "open_pr": True,
+                "allow_workflows": True,
+                "commit_message": "add validated github actions ci workflow",
+                "files": [
+                    {"path": "Dockerfile", "content": "FROM python:3.12-slim\n"},
+                    {"path": ".github/workflows/ci.yml", "content": "name: CI\non: push\n"},
+                ],
+            },
+        )
+    assert ok_wf.status_code == 200
+    assert ok_wf.json()["files_committed"] == ["Dockerfile", ".github/workflows/ci.yml"]

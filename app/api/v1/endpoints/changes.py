@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.agents.artifacts import extract_github_url
+from app.agents.devops.tools import is_allowed_devops_path
 from app.agents.test_debugger.tools import (
     CREATE_BRANCH,
     CREATE_PULL_REQUEST,
@@ -48,6 +49,12 @@ class CommitChangesRequest(BaseModel):
         min_length=1,
         max_length=200,
     )
+    allow_workflows: bool = Field(
+        default=False,
+        description=(
+            "Explicit human confirmation flag required to commit `.github/workflows/*.yml` files."
+        ),
+    )
     pr_title: str | None = Field(default=None, max_length=200)
     pr_body: str | None = Field(default=None, max_length=4000)
 
@@ -81,12 +88,16 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
       5. Optionally open a Pull Request (`create_pull_request`, `readonly=False`).
     """
     for item in body.files:
-        if not is_allowed_code_or_test_path(item.path):
+        path = item.path.strip()
+        allowed_code = is_allowed_code_or_test_path(path)
+        allowed_workflow = body.allow_workflows and is_allowed_devops_path(path)
+        if not (allowed_code or allowed_workflow):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
                     f"Refused protected or unsafe path '{item.path}'. "
-                    "Cannot modify `.github/workflows/`, `.env*`, keys, or traversal paths."
+                    "Workflow files require explicit confirmation (`allow_workflows=true`), "
+                    "and `.env*`, keys, `.git/`, and traversal paths are always blocked."
                 ),
             )
 
@@ -141,6 +152,16 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
         readonly=False,
     )
     if push_raw.startswith("MCP Tool Error:"):
+        lower_err = push_raw.lower()
+        if "workflow" in lower_err and ("scope" in lower_err or "oauth" in lower_err):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "GitHub rejected `.github/workflows/*` push because your OAuth token is "
+                    "missing the `workflow` scope. Click Disconnect → Connect GitHub in the "
+                    "sidebar to re-authorize with `workflow` scope and retry."
+                ),
+            )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=push_raw)
 
     commit_url = extract_github_url(push_raw)

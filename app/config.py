@@ -83,7 +83,7 @@ class Settings(BaseSettings):
         description="Callback URL registered in your GitHub OAuth App settings.",
     )
     github_oauth_scopes: str = Field(
-        default="repo,read:org",
+        default="repo,workflow,read:org",
         description="OAuth scopes requested during GitHub authorization.",
     )
     github_oauth_token_ttl_seconds: int = Field(

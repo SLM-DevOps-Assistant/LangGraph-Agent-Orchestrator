@@ -61,6 +61,26 @@ _TEST_DEBUG_KEYWORDS = (
     "propose a fix",
     "patch",
 )
+_DEVOPS_KEYWORDS = (
+    "dockerfile",
+    "docker-compose",
+    "docker compose",
+    "containerize",
+    "dockerize",
+    "ci/cd",
+    "ci pipeline",
+    "github actions workflow",
+    "create a workflow",
+    "generate a workflow",
+    "harden",
+    "kubernetes",
+    "k8s",
+    "helm",
+    "nginx",
+    "deployment",
+    "deploy",
+    "production readiness",
+)
 
 
 def create_supervisor_router_node(
@@ -225,6 +245,7 @@ def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[st
     wants_test_debug = registry.has("test_debug_agent") and any(
         k in lower for k in _TEST_DEBUG_KEYWORDS
     )
+    wants_devops = registry.has("devops_agent") and any(k in lower for k in _DEVOPS_KEYWORDS)
     wants_analysis = registry.has("code_analyst") and any(
         k in lower for k in _CODE_REVIEW_KEYWORDS
     )
@@ -235,6 +256,8 @@ def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[st
             plan.append("code_analyst")
         if wants_test_debug:
             plan.append("test_debug_agent")
+        if wants_devops:
+            plan.append("devops_agent")
         if wants_docs:
             plan.append("documentation_agent")
         if plan:

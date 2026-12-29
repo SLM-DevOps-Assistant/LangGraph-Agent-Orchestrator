@@ -57,8 +57,18 @@ def infer_language_from_filename(filename: str) -> str:
     """Infer a syntax-highlighting language label from a repository file path."""
     cleaned = filename.strip()
     lower_name = PurePosixPath(cleaned).name.lower()
-    if lower_name == "dockerfile" or lower_name.startswith("dockerfile."):
+    if (
+        lower_name == "dockerfile"
+        or lower_name.startswith("dockerfile.")
+        or lower_name == ".dockerignore"
+    ):
         return "dockerfile"
+    if lower_name == "makefile":
+        return "makefile"
+    if lower_name.startswith("nginx") and lower_name.endswith(".conf"):
+        return "nginx"
+    if lower_name.startswith(".env."):
+        return "dotenv"
     suffix = PurePosixPath(cleaned).suffix.lower()
     return _EXT_TO_LANGUAGE.get(suffix, "text")
 
