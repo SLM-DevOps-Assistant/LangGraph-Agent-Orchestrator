@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="mock-key")
     llm_model: str = Field(default="deepseek-chat")
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    llm_max_tokens: int = Field(default=4096, ge=64)
+    llm_max_tokens: int = Field(default=8192, ge=64)
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
 
     # LangGraph Checkpointer & Token Store (Memory or Redis)

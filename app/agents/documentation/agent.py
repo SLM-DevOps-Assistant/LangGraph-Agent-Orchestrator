@@ -43,6 +43,11 @@ _AUTH_FAILURE_SIGNALS = (
 )
 _SHA_PATTERN = re.compile(r"SHA:\s*([0-9a-f]{40})", re.IGNORECASE)
 _URL_PATTERN = re.compile(r"https://github\.com/[^\s\"'<>)}\]]+")
+_ARTIFACT_TAG_RE = re.compile(
+    r"<document_artifact\b([^>]*)>(.*?)</document_artifact>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ATTR_RE = re.compile(r'([a-zA-Z_][\w\-]*)\s*=\s*"([^"]*)"')
 
 
 class DocumentationAgent(BaseAgent):
@@ -141,18 +146,23 @@ class DocumentationAgent(BaseAgent):
         if has_tool_calls:
             return {"messages": [ai_message]}
 
-        content = str(ai_message.content) or ""
-        return {
+        raw_content = str(ai_message.content) or ""
+        clean_content, extracted_artifacts = self._extract_inline_artifacts(raw_content)
+
+        delta: dict[str, Any] = {
             "messages": [ai_message],
-            "final_response": content,
+            "final_response": clean_content,
             "agent_outputs": [
                 {
                     "agent": self._metadata.name,
                     "display_name": self._metadata.display_name,
-                    "content": content,
+                    "content": clean_content,
                 }
             ],
         }
+        if extracted_artifacts:
+            delta["artifacts"] = extracted_artifacts
+        return delta
 
     async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
         metadata = state.get("metadata") or {}
@@ -257,7 +267,16 @@ class DocumentationAgent(BaseAgent):
         # 1. Local UI artifact staging (never touches GitHub)
         if tool_name == PRESENT_DOCUMENT_ARTIFACT:
             filename = str(tool_args.get("filename") or "README.md").strip()
-            content = str(tool_args.get("content") or "")
+            content = str(tool_args.get("content") or "").strip()
+            if not content:
+                return (
+                    "ToolError: `content` was empty or malformed JSON. Instead of calling "
+                    "`present_document_artifact`, embed the full Markdown directly in your final "
+                    'response inside `<document_artifact filename="README.md" owner="..." '
+                    'repo="..." branch="main">...</document_artifact>` tags.',
+                    False,
+                    None,
+                )
             owner = str(tool_args.get("owner") or "").strip() or None
             repo = str(tool_args.get("repo") or "").strip() or None
             branch = str(tool_args.get("branch") or "main").strip()
@@ -410,6 +429,43 @@ class DocumentationAgent(BaseAgent):
         except Exception:
             return None
         return None
+
+    @staticmethod
+    def _extract_inline_artifacts(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+        """Extract `<document_artifact ...>...</document_artifact>` blocks into structured UI artifacts."""
+        artifacts: list[dict[str, Any]] = []
+
+        def _capture(match: re.Match[str]) -> str:
+            attr_str, body = match.group(1), match.group(2).strip()
+            if not body:
+                return ""
+            attrs = dict(_ATTR_RE.findall(attr_str))
+            filename = attrs.get("filename", "README.md").strip() or "README.md"
+            owner = attrs.get("owner", "").strip() or None
+            repo = attrs.get("repo", "").strip() or None
+            branch = attrs.get("branch", "main").strip() or "main"
+            artifact_id = f"{owner}/{repo}/{filename}" if owner and repo else filename
+            artifacts.append(
+                {
+                    "id": artifact_id,
+                    "filename": filename,
+                    "content": body,
+                    "language": "markdown",
+                    "owner": owner,
+                    "repo": repo,
+                    "branch": branch,
+                    "committed": False,
+                }
+            )
+            return ""
+
+        cleaned = _ARTIFACT_TAG_RE.sub(_capture, raw_text).strip()
+        if not cleaned and artifacts:
+            cleaned = (
+                f"I drafted `{artifacts[0]['filename']}` in the interactive preview below. "
+                "Would you like me to commit it to GitHub?"
+            )
+        return cleaned, artifacts
 
     @staticmethod
     def _extract_github_url(text: str) -> str | None:

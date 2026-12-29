@@ -267,3 +267,49 @@ async def test_documentation_agent_requires_oauth_to_commit_readme() -> None:
 
     assert len(mcp.calls) == 0
     assert result["auth_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_documentation_agent_extracts_inline_document_artifact_xml() -> None:
+    llm = FakeLLMClient(
+        [
+            AIMessage(
+                content=(
+                    "Here is a summary of your updated README.\n\n"
+                    '<document_artifact filename="README.md" owner="JunaidUthman" repo="demo" branch="main">\n'
+                    "# Demo\n\n```python\nprint(\"hello\")\n```\n"
+                    "</document_artifact>\n\n"
+                    "Would you like me to commit this README.md to JunaidUthman/demo?"
+                )
+            )
+        ]
+    )
+    agent = DocumentationAgent(llm_client=llm, mcp_client=FakeMCPClient(), max_tool_calls=6)
+    subgraph = agent.build_subgraph()
+
+    result = await subgraph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Update README for JunaidUthman/demo")],
+            "target_agent": None,
+            "selected_agent": "documentation_agent",
+            "agent_plan": ["documentation_agent"],
+            "agent_step": 0,
+            "agent_outputs": [],
+            "artifacts": [],
+            "routing_reason": "README update",
+            "tool_call_count": 0,
+            "final_response": None,
+            "auth_required": False,
+            "metadata": {},
+        }
+    )
+
+    assert len(result["artifacts"]) == 1
+    art = result["artifacts"][0]
+    assert art["filename"] == "README.md"
+    assert art["owner"] == "JunaidUthman"
+    assert art["repo"] == "demo"
+    assert art["committed"] is False
+    assert 'print("hello")' in art["content"]
+    assert "<document_artifact" not in result["final_response"]
+    assert "Would you like me to commit" in result["final_response"]
