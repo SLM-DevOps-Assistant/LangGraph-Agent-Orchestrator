@@ -241,7 +241,7 @@ DEVOPS_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "repo_url": {
                         "type": "string",
-                        "description": "Full HTTPS GitHub URL (e.g., https://github.com/owner/repo).",
+                        "description": "Full HTTPS GitHub or GitLab URL (e.g., https://github.com/owner/repo or https://gitlab.com/group/project).",
                     },
                     "branch": {
                         "type": "string",

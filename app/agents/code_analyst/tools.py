@@ -177,14 +177,14 @@ CODE_ANALYST_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "Run automated multi-language static analysis (Semgrep security/bug rules across 30+ "
                 "languages, Lizard cyclomatic complexity metrics, and Ruff for Python) inside an "
-                "isolated sandbox on a GitHub repository."
+                "isolated sandbox on a GitHub or GitLab repository."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "repo_url": {
                         "type": "string",
-                        "description": "Full HTTPS GitHub URL (e.g., https://github.com/owner/repo).",
+                        "description": "Full HTTPS GitHub or GitLab URL (e.g., https://github.com/owner/repo or https://gitlab.com/group/project).",
                     },
                     "branch": {
                         "type": "string",
@@ -202,14 +202,14 @@ CODE_ANALYST_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "Auto-detect and run the repository's test suite (Python pytest/unittest, JS/TS npm "
                 "test, Go test, Java Maven/Gradle JUnit, C/C++ ctest/make test) inside an isolated "
-                "sandbox and report results."
+                "sandbox on a GitHub or GitLab repository and report results."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "repo_url": {
                         "type": "string",
-                        "description": "Full HTTPS GitHub URL (e.g., https://github.com/owner/repo).",
+                        "description": "Full HTTPS GitHub or GitLab URL (e.g., https://github.com/owner/repo or https://gitlab.com/group/project).",
                     },
                     "branch": {
                         "type": "string",
