@@ -1,0 +1,205 @@
+"""Atomic multi-file commit + PR endpoint for verified tests, fixes, and docs."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request, status
+from pydantic import BaseModel, Field
+
+from app.agents.artifacts import extract_github_url
+from app.agents.test_debugger.tools import (
+    CREATE_BRANCH,
+    CREATE_PULL_REQUEST,
+    PUSH_FILES,
+    TEST_DEBUG_ALLOWED_TOOLS,
+    is_allowed_code_or_test_path,
+)
+from app.core.logging import get_logger
+
+logger = get_logger("api.v1.changes")
+router = APIRouter(prefix="/api/v1/changes", tags=["Code & Test Commits"])
+
+
+class CommitFileItem(BaseModel):
+    """Single repository file to commit atomically."""
+
+    path: str = Field(..., min_length=1, max_length=256)
+    content: str = Field(..., min_length=1)
+
+
+class CommitChangesRequest(BaseModel):
+    """Payload submitted when committing one or more verified code/test files in one PR."""
+
+    user_id: str = Field(..., min_length=1, max_length=128)
+    owner: str = Field(..., min_length=1, max_length=100)
+    repo: str = Field(..., min_length=1, max_length=100)
+    files: list[CommitFileItem] = Field(..., min_length=1, max_length=25)
+    branch: str = Field(default="test/add-tests-and-fixes", min_length=1, max_length=128)
+    base_branch: str = Field(default="main", min_length=1, max_length=128)
+    create_new_branch: bool = Field(
+        default=True,
+        description="Create `branch` from `base_branch` before committing.",
+    )
+    open_pr: bool = Field(
+        default=True,
+        description="Automatically open a Pull Request into `base_branch` when `branch != base_branch`.",
+    )
+    commit_message: str = Field(
+        default="add verified tests and bug fixes",
+        min_length=1,
+        max_length=200,
+    )
+    pr_title: str | None = Field(default=None, max_length=200)
+    pr_body: str | None = Field(default=None, max_length=4000)
+
+
+class CommitChangesResponse(BaseModel):
+    """Result of committing one or more files atomically via GitHub MCP."""
+
+    committed: bool = True
+    owner: str
+    repo: str
+    branch: str
+    files_committed: list[str]
+    commit_url: str | None = None
+    pr_url: str | None = None
+    message: str
+
+
+@router.post(
+    "/commit",
+    response_model=CommitChangesResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Commit one or more verified code/test files atomically and optionally open a PR",
+)
+async def commit_changes(body: CommitChangesRequest, request: Request) -> CommitChangesResponse:
+    """
+    Atomic multi-file commit workflow backed by GitHub MCP `push_files` and per-user OAuth:
+      1. Validate every file path against protected paths (`.github/workflows/*`, `.env*`, keys, `..`).
+      2. Require an active user GitHub OAuth token from `TokenStore`.
+      3. Create the target branch from `base_branch` if requested.
+      4. Push all files together in one atomic commit (`push_files`, `readonly=False`).
+      5. Optionally open a Pull Request (`create_pull_request`, `readonly=False`).
+    """
+    for item in body.files:
+        if not is_allowed_code_or_test_path(item.path):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Refused protected or unsafe path '{item.path}'. "
+                    "Cannot modify `.github/workflows/`, `.env*`, keys, or traversal paths."
+                ),
+            )
+
+    token_store = request.app.state.token_store
+    mcp_client = request.app.state.mcp_client
+    allowed = set(TEST_DEBUG_ALLOWED_TOOLS)
+
+    record = await token_store.get_token(body.user_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="GitHub OAuth connection required to commit files. Click 'Connect GitHub' first.",
+        )
+
+    token = record.access_token
+    target_branch = body.branch.strip()
+    base_branch = body.base_branch.strip()
+
+    # 1. Create new branch from base_branch if requested
+    if body.create_new_branch and target_branch != base_branch:
+        try:
+            await mcp_client.execute_tool(
+                CREATE_BRANCH,
+                {
+                    "owner": body.owner,
+                    "repo": body.repo,
+                    "branch": target_branch,
+                    "from_branch": base_branch,
+                },
+                allowed_tools=allowed,
+                agent_name="test_debug_agent",
+                auth_token=token,
+                readonly=False,
+            )
+        except Exception as exc:
+            if "already exists" not in str(exc).lower() and "422" not in str(exc):
+                logger.warning("Branch creation note for %s: %s", target_branch, exc)
+
+    # 2. Push all files together in one atomic commit
+    push_raw = await mcp_client.execute_tool(
+        PUSH_FILES,
+        {
+            "owner": body.owner,
+            "repo": body.repo,
+            "branch": target_branch,
+            "message": body.commit_message,
+            "files": [{"path": f.path.strip(), "content": f.content} for f in body.files],
+        },
+        allowed_tools=allowed,
+        agent_name="test_debug_agent",
+        auth_token=token,
+        readonly=False,
+    )
+    if push_raw.startswith("MCP Tool Error:"):
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=push_raw)
+
+    commit_url = extract_github_url(push_raw)
+    committed_paths = [f.path.strip() for f in body.files]
+
+    # 3. Optionally open a Pull Request
+    pr_url: str | None = None
+    if body.open_pr and target_branch != base_branch:
+        files_bullet = "\n".join(f"- `{p}`" for p in committed_paths)
+        pr_body = (
+            body.pr_body
+            or f"Verified changes submitted via Test & Debug Agent:\n\n{files_bullet}"
+        )
+        try:
+            pr_raw = await mcp_client.execute_tool(
+                CREATE_PULL_REQUEST,
+                {
+                    "owner": body.owner,
+                    "repo": body.repo,
+                    "title": body.pr_title or body.commit_message,
+                    "head": target_branch,
+                    "base": base_branch,
+                    "body": pr_body,
+                },
+                allowed_tools=allowed,
+                agent_name="test_debug_agent",
+                auth_token=token,
+                readonly=False,
+            )
+            if not pr_raw.startswith("MCP Tool Error:"):
+                pr_url = extract_github_url(pr_raw)
+        except Exception as exc:
+            logger.warning("PR creation skipped/failed after atomic commit: %s", exc)
+
+    logger.info(
+        "Committed %d file(s) to %s/%s on branch %s (pr=%s)",
+        len(committed_paths),
+        body.owner,
+        body.repo,
+        target_branch,
+        bool(pr_url),
+    )
+
+    file_summary = (
+        f"`{committed_paths[0]}`"
+        if len(committed_paths) == 1
+        else f"{len(committed_paths)} files"
+    )
+    return CommitChangesResponse(
+        committed=True,
+        owner=body.owner,
+        repo=body.repo,
+        branch=target_branch,
+        files_committed=committed_paths,
+        commit_url=commit_url,
+        pr_url=pr_url,
+        message=(
+            f"Committed {file_summary} to `{target_branch}` and opened a Pull Request."
+            if pr_url
+            else f"Committed {file_summary} to `{target_branch}`."
+        ),
+    )

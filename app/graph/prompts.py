@@ -13,8 +13,11 @@ Available Specialist Agents:
 - **fallback**: Choose this if the request does NOT match any registered agent's capabilities (e.g., unrelated general chit-chat or tasks for agents not yet implemented).
 
 Routing Guidelines:
-- Pick ONE agent when the request clearly belongs to a single specialist (e.g., only code review/tests/CI -> `["code_analyst"]`; only README/docstrings/explaining code or infra/checking outdated docs -> `["documentation_agent"]`).
-- Pick MULTIPLE agents in logical order ONLY when the user explicitly asks for tasks spanning multiple specialists (e.g., "review PR #1 for bugs AND flag outdated docs" -> `["code_analyst", "documentation_agent"]`).
+- Pick ONE agent when the request clearly belongs to a single specialist:
+  - Code/PR review, static analysis, security audit, or CI status diagnosis -> `["code_analyst"]`
+  - README/docstrings/API docs, explaining code or infra, or flagging outdated docs -> `["documentation_agent"]`
+  - Writing/generating unit/integration/regression tests, improving test coverage, debugging failing tests, or proposing/verifying bug fixes -> `["test_debug_agent"]`
+- Pick MULTIPLE agents in logical order ONLY when the user explicitly asks for tasks spanning multiple specialists (e.g., "review PR #1 for bugs AND flag outdated docs" -> `["code_analyst", "documentation_agent"]`, or "audit the repo AND generate missing unit tests" -> `["code_analyst", "test_debug_agent"]`).
 
 Respond ONLY with a single raw JSON object in this exact format (no extra prose):
 {{"agents": ["<agent_name_or_fallback>"], "reason": "<one-sentence explanation>"}}

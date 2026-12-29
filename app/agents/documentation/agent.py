@@ -10,6 +10,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 
+from app.agents.artifacts import extract_github_url, extract_inline_artifacts
 from app.agents.base import AgentMetadata, BaseAgent
 from app.agents.documentation.prompts import DOCUMENTATION_SYSTEM_PROMPT
 from app.agents.documentation.tools import (
@@ -42,12 +43,6 @@ _AUTH_FAILURE_SIGNALS = (
     "repository not found",
 )
 _SHA_PATTERN = re.compile(r"SHA:\s*([0-9a-f]{40})", re.IGNORECASE)
-_URL_PATTERN = re.compile(r"https://github\.com/[^\s\"'<>)}\]]+")
-_ARTIFACT_TAG_RE = re.compile(
-    r"<document_artifact\b([^>]*)>(.*?)</document_artifact>",
-    re.DOTALL | re.IGNORECASE,
-)
-_ATTR_RE = re.compile(r'([a-zA-Z_][\w\-]*)\s*=\s*"([^"]*)"')
 
 
 class DocumentationAgent(BaseAgent):
@@ -147,7 +142,7 @@ class DocumentationAgent(BaseAgent):
             return {"messages": [ai_message]}
 
         raw_content = str(ai_message.content) or ""
-        clean_content, extracted_artifacts = self._extract_inline_artifacts(raw_content)
+        clean_content, extracted_artifacts = extract_inline_artifacts(raw_content)
 
         delta: dict[str, Any] = {
             "messages": [ai_message],
@@ -358,10 +353,10 @@ class DocumentationAgent(BaseAgent):
                     "repo": repo,
                     "branch": branch,
                     "committed": True,
-                    "commit_url": self._extract_github_url(output),
+                    "commit_url": extract_github_url(output),
                 }
             elif tool_name == CREATE_PULL_REQUEST and "error" not in output.lower()[:40]:
-                pr_url = self._extract_github_url(output)
+                pr_url = extract_github_url(output)
                 if pr_url and tool_args.get("owner") and tool_args.get("repo"):
                     owner = str(tool_args["owner"])
                     repo = str(tool_args["repo"])
@@ -429,60 +424,6 @@ class DocumentationAgent(BaseAgent):
         except Exception:
             return None
         return None
-
-    @staticmethod
-    def _extract_inline_artifacts(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
-        """Extract `<document_artifact ...>...</document_artifact>` blocks into structured UI artifacts."""
-        artifacts: list[dict[str, Any]] = []
-
-        def _capture(match: re.Match[str]) -> str:
-            attr_str, body = match.group(1), match.group(2).strip()
-            if not body:
-                return ""
-            attrs = dict(_ATTR_RE.findall(attr_str))
-            filename = attrs.get("filename", "README.md").strip() or "README.md"
-            owner = attrs.get("owner", "").strip() or None
-            repo = attrs.get("repo", "").strip() or None
-            branch = attrs.get("branch", "main").strip() or "main"
-            artifact_id = f"{owner}/{repo}/{filename}" if owner and repo else filename
-            artifacts.append(
-                {
-                    "id": artifact_id,
-                    "filename": filename,
-                    "content": body,
-                    "language": "markdown",
-                    "owner": owner,
-                    "repo": repo,
-                    "branch": branch,
-                    "committed": False,
-                }
-            )
-            return ""
-
-        cleaned = _ARTIFACT_TAG_RE.sub(_capture, raw_text).strip()
-        if not cleaned and artifacts:
-            cleaned = (
-                f"I drafted `{artifacts[0]['filename']}` in the interactive preview below. "
-                "Would you like me to commit it to GitHub?"
-            )
-        return cleaned, artifacts
-
-    @staticmethod
-    def _extract_github_url(text: str) -> str | None:
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict):
-                for key in ("html_url", "url"):
-                    val = data.get(key)
-                    if isinstance(val, str) and val.startswith("https://github.com/"):
-                        return val
-                commit = data.get("commit")
-                if isinstance(commit, dict) and isinstance(commit.get("html_url"), str):
-                    return commit["html_url"]
-        except Exception:
-            pass
-        match = _URL_PATTERN.search(text)
-        return match.group(0) if match else None
 
     @staticmethod
     def _looks_like_private_repo_error(text: str) -> bool:

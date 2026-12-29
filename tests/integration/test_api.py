@@ -27,10 +27,11 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
         catalog = client.get("/api/v1/agents")
         assert catalog.status_code == 200
         c_body = catalog.json()
-        assert c_body["count"] == 2
+        assert c_body["count"] == 3
         by_name = {agent["name"]: agent for agent in c_body["agents"]}
         assert "code_analyst" in by_name
         assert "documentation_agent" in by_name
+        assert "test_debug_agent" in by_name
         assert set(by_name["code_analyst"]["allowed_tools"]) == {
             "get_repository_tree",
             "get_file_contents",
@@ -321,3 +322,84 @@ def test_docs_commit_endpoint_enforces_oauth_and_commits_readme(test_settings: S
     write_call = next(c for c in fake_mcp.calls if c["tool_name"] == "create_or_update_file")
     assert write_call["readonly"] is False
     assert write_call["arguments"]["sha"] == "1111111111111111111111111111111111111111"
+
+
+def test_changes_commit_endpoint_pushes_multiple_files_atomically(test_settings: Settings) -> None:
+    import asyncio
+
+    from app.infrastructure.token_store import GitHubTokenRecord, InMemoryTokenStore
+
+    store = InMemoryTokenStore()
+    fake_mcp = FakeMCPClient(
+        outputs={
+            "create_branch": '{"ref": "refs/heads/test/add-tests"}',
+            "push_files": '{"commit": {"html_url": "https://github.com/JunaidUthman/demo/commit/999aaa"}}',
+            "create_pull_request": '{"html_url": "https://github.com/JunaidUthman/demo/pull/7"}',
+        }
+    )
+    app = create_app(
+        settings=test_settings,
+        llm_client=FakeLLMClient([]),
+        mcp_client=fake_mcp,
+        token_store=store,
+    )
+
+    with TestClient(app) as client:
+        # 1. Blocks protected workflow path
+        blocked = client.post(
+            "/api/v1/changes/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "files": [{"path": ".github/workflows/ci.yml", "content": "name: bad"}],
+            },
+        )
+        assert blocked.status_code == 403
+
+        # 2. Requires OAuth
+        unauth = client.post(
+            "/api/v1/changes/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "files": [{"path": "tests/test_app.py", "content": "def test_x(): assert True"}],
+            },
+        )
+        assert unauth.status_code == 401
+
+        # 3. Commits multiple files in one atomic push_files call + opens PR
+        asyncio.run(
+            store.save_token(
+                "u1",
+                GitHubTokenRecord(access_token="gho_live_token", login="JunaidUthman"),
+            )
+        )
+        ok = client.post(
+            "/api/v1/changes/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "branch": "test/add-tests",
+                "base_branch": "main",
+                "create_new_branch": True,
+                "open_pr": True,
+                "commit_message": "fix discount bug and add regression tests",
+                "files": [
+                    {"path": "src/app.py", "content": "def apply_discount(p, d): return p * (1 - d/100)"},
+                    {"path": "tests/test_app.py", "content": "def test_discount(): assert True"},
+                ],
+            },
+        )
+
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["committed"] is True
+    assert body["files_committed"] == ["src/app.py", "tests/test_app.py"]
+    assert body["commit_url"] == "https://github.com/JunaidUthman/demo/commit/999aaa"
+    assert body["pr_url"] == "https://github.com/JunaidUthman/demo/pull/7"
+    push_call = next(c for c in fake_mcp.calls if c["tool_name"] == "push_files")
+    assert push_call["readonly"] is False
+    assert len(push_call["arguments"]["files"]) == 2

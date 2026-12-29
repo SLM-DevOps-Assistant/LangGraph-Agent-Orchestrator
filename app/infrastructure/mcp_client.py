@@ -14,7 +14,9 @@ from app.core.logging import get_logger
 
 logger = get_logger("infrastructure.mcp_client")
 
-SANDBOX_TOOLS: frozenset[str] = frozenset({"run_static_analysis", "run_repository_tests"})
+SANDBOX_TOOLS: frozenset[str] = frozenset(
+    {"run_static_analysis", "run_repository_tests", "verify_patch_and_tests"}
+)
 
 
 class MCPClientProtocol(Protocol):

@@ -25,10 +25,8 @@ _CODE_REVIEW_KEYWORDS = (
     "analyze",
     "analyse",
     "audit",
-    "bugs",
     "security",
     "static analysis",
-    "test",
     "ci",
     "workflow",
     "actions",
@@ -43,6 +41,25 @@ _DOCS_KEYWORDS = (
     "api doc",
     "explain",
     "document",
+)
+_TEST_DEBUG_KEYWORDS = (
+    "generate test",
+    "generate unit test",
+    "write test",
+    "write unit test",
+    "add test",
+    "add unit test",
+    "unit test",
+    "integration test",
+    "regression test",
+    "coverage",
+    "debug",
+    "fix failing",
+    "fix the failing",
+    "fix bug",
+    "fix the bug",
+    "propose a fix",
+    "patch",
 )
 
 
@@ -205,25 +222,33 @@ def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[st
     )
 
     wants_docs = registry.has("documentation_agent") and any(k in lower for k in _DOCS_KEYWORDS)
-    wants_analysis = registry.has("code_analyst") and (
-        any(k in lower for k in _CODE_REVIEW_KEYWORDS) or bool(_GITHUB_URL_PATTERN.search(user_prompt))
+    wants_test_debug = registry.has("test_debug_agent") and any(
+        k in lower for k in _TEST_DEBUG_KEYWORDS
+    )
+    wants_analysis = registry.has("code_analyst") and any(
+        k in lower for k in _CODE_REVIEW_KEYWORDS
     )
 
-    if has_repo_context and wants_analysis and wants_docs:
-        return (
-            ["code_analyst", "documentation_agent"],
-            "Detected both code/PR review and documentation tasks.",
-        )
-    if wants_docs and has_repo_context:
-        return (
-            ["documentation_agent"],
-            "Detected documentation or explanation intent.",
-        )
-    if wants_analysis and has_repo_context:
-        return (
-            ["code_analyst"],
-            "Detected repository/PR code analysis intent.",
-        )
+    if has_repo_context:
+        plan: list[str] = []
+        if wants_analysis:
+            plan.append("code_analyst")
+        if wants_test_debug:
+            plan.append("test_debug_agent")
+        if wants_docs:
+            plan.append("documentation_agent")
+        if plan:
+            return (
+                plan,
+                f"Detected intent matching {', '.join(plan)}.",
+            )
+        if registry.has("code_analyst") and (
+            bool(_GITHUB_URL_PATTERN.search(user_prompt)) or "bugs" in lower or "test" in lower
+        ):
+            return (
+                ["code_analyst"],
+                "Detected repository/PR code analysis intent.",
+            )
 
     return (
         [],

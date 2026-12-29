@@ -9,6 +9,7 @@ from __future__ import annotations
 from app.agents.code_analyst import CodeAnalystAgent
 from app.agents.documentation import DocumentationAgent
 from app.agents.registry import AgentRegistry
+from app.agents.test_debugger import TestDebuggerAgent
 from app.config import Settings
 from app.infrastructure.llm_client import LLMClientProtocol
 from app.infrastructure.mcp_client import MCPClientProtocol
@@ -37,6 +38,16 @@ def create_agent_registry(
     # Specialist 2: Documentation Agent (explanations, README/docstrings/API docs, PR doc-drift)
     registry.register(
         DocumentationAgent(
+            llm_client=llm_client,
+            mcp_client=mcp_client,
+            token_store=token_store,
+            max_tool_calls=settings.max_tool_calls_per_run,
+        )
+    )
+
+    # Specialist 3: Test Generation & Debugging Agent (coverage, debugging, test gen, sandbox verification)
+    registry.register(
+        TestDebuggerAgent(
             llm_client=llm_client,
             mcp_client=mcp_client,
             token_store=token_store,
