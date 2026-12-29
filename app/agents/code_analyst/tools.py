@@ -2,21 +2,26 @@
 
 Includes:
   - Repository reading: get_repository_tree, get_file_contents, search_code, get_commit
+  - PR reading (read-only): list_pull_requests, pull_request_read
   - Read-only GitHub Actions CI diagnosis (NO triggering): actions_list, actions_get, get_job_logs
   - Isolated multi-language static analysis & test execution: run_static_analysis, run_repository_tests
-
-Write/mutation and trigger tools (`push_files`, `create_branch`, `actions_run_trigger`, etc.)
-are intentionally excluded.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-GET_REPOSITORY_TREE = "get_repository_tree"
-GET_FILE_CONTENTS = "get_file_contents"
-SEARCH_CODE = "search_code"
-GET_COMMIT = "get_commit"
+from app.agents.shared_tools import (
+    GET_COMMIT,
+    GET_FILE_CONTENTS,
+    GET_REPOSITORY_TREE,
+    GITHUB_PR_READ_TOOLS,
+    GITHUB_REPO_READ_TOOLS,
+    LIST_PULL_REQUESTS,
+    PULL_REQUEST_READ,
+    SEARCH_CODE,
+)
+
 ACTIONS_LIST = "actions_list"
 ACTIONS_GET = "actions_get"
 GET_JOB_LOGS = "get_job_logs"
@@ -28,6 +33,8 @@ CODE_ANALYST_ALLOWED_TOOLS: tuple[str, ...] = (
     GET_FILE_CONTENTS,
     SEARCH_CODE,
     GET_COMMIT,
+    LIST_PULL_REQUESTS,
+    PULL_REQUEST_READ,
     ACTIONS_LIST,
     ACTIONS_GET,
     GET_JOB_LOGS,
@@ -36,98 +43,8 @@ CODE_ANALYST_ALLOWED_TOOLS: tuple[str, ...] = (
 )
 
 CODE_ANALYST_TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": GET_REPOSITORY_TREE,
-            "description": (
-                "Get the tree structure (files and directories) of a GitHub repository. "
-                "Call this first to understand the project layout before reading individual files."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "owner": {"type": "string", "description": "Repository owner (user or org)."},
-                    "repo": {"type": "string", "description": "Repository name."},
-                    "recursive": {
-                        "type": "boolean",
-                        "description": "Set true to list all nested files recursively.",
-                    },
-                    "tree_sha": {
-                        "type": "string",
-                        "description": "Optional branch, tag, or commit SHA.",
-                    },
-                    "path_filter": {
-                        "type": "string",
-                        "description": "Optional path prefix to narrow the tree (e.g., 'src/').",
-                    },
-                },
-                "required": ["owner", "repo"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": GET_FILE_CONTENTS,
-            "description": "Get the contents of a file or directory listing from a GitHub repository.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "owner": {"type": "string", "description": "Repository owner."},
-                    "repo": {"type": "string", "description": "Repository name."},
-                    "path": {
-                        "type": "string",
-                        "description": "Relative path to the file or directory (e.g., 'src/main.py').",
-                    },
-                    "ref": {"type": "string", "description": "Optional git branch or tag name."},
-                },
-                "required": ["owner", "repo", "path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": SEARCH_CODE,
-            "description": (
-                "Search for specific symbols, functions, or patterns inside a GitHub repository "
-                "(include `repo:owner/repo` in the query)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "GitHub code search query (e.g., 'FastAPI repo:owner/repo').",
-                    },
-                    "perPage": {"type": "number", "description": "Number of results per page (1-100)."},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": GET_COMMIT,
-            "description": "Get details and changed files for a specific commit or branch tip.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "owner": {"type": "string", "description": "Repository owner."},
-                    "repo": {"type": "string", "description": "Repository name."},
-                    "sha": {"type": "string", "description": "Commit SHA, branch name, or tag name."},
-                    "detail": {
-                        "type": "string",
-                        "enum": ["none", "stats", "full_patch"],
-                        "description": "Detail level for changed files (default: 'stats').",
-                    },
-                },
-                "required": ["owner", "repo", "sha"],
-            },
-        },
-    },
+    *GITHUB_REPO_READ_TOOLS,
+    *GITHUB_PR_READ_TOOLS,
     {
         "type": "function",
         "function": {

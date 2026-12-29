@@ -62,13 +62,14 @@ class CodeAnalystAgent(BaseAgent):
             name="code_analyst",
             display_name="Code Analyst Agent",
             description=(
-                "Reviews GitHub repositories (public or OAuth-connected private repos) for bugs, "
-                "security risks, maintainability, static analysis findings, test results, and "
-                "GitHub Actions CI/CD diagnostics."
+                "Reviews GitHub repositories and Pull Request diffs (public or OAuth-connected "
+                "private repos) for bugs, security risks, maintainability, static analysis "
+                "findings, test results, and GitHub Actions CI/CD diagnostics."
             ),
-            version="2.0.0",
+            version="2.1.0",
             capabilities=(
                 "github_repo_review",
+                "pull_request_code_review",
                 "private_repo_oauth_access",
                 "static_code_quality_analysis",
                 "multi_language_test_execution",
@@ -77,6 +78,7 @@ class CodeAnalystAgent(BaseAgent):
             allowed_tools=CODE_ANALYST_ALLOWED_TOOLS,
             routing_examples=(
                 "Review the code in https://github.com/owner/repo",
+                "Review PR #1 on https://github.com/owner/repo for bugs and security issues",
                 "Run static analysis and tests on https://github.com/org/project",
                 "Why did the latest GitHub Actions CI run fail on https://github.com/owner/repo?",
             ),
