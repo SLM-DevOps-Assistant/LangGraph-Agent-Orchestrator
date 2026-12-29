@@ -1,19 +1,23 @@
-"""Dynamic system prompt builder for the Supervisor Router node."""
+"""Dynamic system prompt builder for the multi-agent Supervisor Router node."""
 
 from __future__ import annotations
 
 from app.agents.registry import AgentRegistry
 
 SUPERVISOR_ROUTING_TEMPLATE = """You are the Supervisor Router for the SLM DevOps Assistant gateway.
-Your ONLY job is to classify the user's latest request and choose which specialist agent should handle it.
+Your ONLY job is to classify the user's latest request and choose which specialist agent (or ordered sequence of agents) should handle it.
 
 Available Specialist Agents:
 {agent_catalog}
 
 - **fallback**: Choose this if the request does NOT match any registered agent's capabilities (e.g., unrelated general chit-chat or tasks for agents not yet implemented).
 
+Routing Guidelines:
+- Pick ONE agent when the request clearly belongs to a single specialist (e.g., only code review/tests/CI -> `["code_analyst"]`; only README/docstrings/explaining code or infra/checking outdated docs -> `["documentation_agent"]`).
+- Pick MULTIPLE agents in logical order ONLY when the user explicitly asks for tasks spanning multiple specialists (e.g., "review PR #1 for bugs AND flag outdated docs" -> `["code_analyst", "documentation_agent"]`).
+
 Respond ONLY with a single raw JSON object in this exact format (no extra prose):
-{{"agent": "<agent_name_or_fallback>", "reason": "<one-sentence explanation>"}}
+{{"agents": ["<agent_name_or_fallback>"], "reason": "<one-sentence explanation>"}}
 """
 
 

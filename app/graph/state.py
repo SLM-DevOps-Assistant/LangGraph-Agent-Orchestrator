@@ -13,12 +13,19 @@ def _merge_outputs(
     left: list[dict[str, Any]] | None,
     right: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    """Reducer appending per-agent outputs; an empty list `[]` resets for a new turn."""
+    """
+    Reducer merging per-agent outputs idempotently across LangGraph subgraph boundaries.
+    An explicit empty list `[]` resets outputs at the start of a new turn.
+    """
     if right is None:
         return list(left or [])
     if len(right) == 0:
         return []
-    return [*(left or []), *right]
+    merged: dict[str, dict[str, Any]] = {}
+    for item in [*(left or []), *right]:
+        key = str(item.get("agent", len(merged)))
+        merged[key] = item
+    return list(merged.values())
 
 
 class OrchestratorState(TypedDict):

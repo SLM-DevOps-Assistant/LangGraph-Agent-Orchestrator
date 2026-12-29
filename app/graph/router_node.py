@@ -1,4 +1,4 @@
-"""Supervisor Router node: classifies user intent and forwards to the right specialist agent."""
+"""Supervisor Router node: classifies intent into a single-agent or multi-agent execution plan."""
 
 from __future__ import annotations
 
@@ -20,7 +20,30 @@ logger = get_logger("graph.router_node")
 FALLBACK_ROUTE = "fallback"
 
 _GITHUB_URL_PATTERN = re.compile(r"https?://(?:www\.)?github\.com/[\w.\-]+/[\w.\-]+", re.IGNORECASE)
-_CODE_REVIEW_KEYWORDS = ("review", "analyze", "analyse", "audit", "inspect", "code quality", "bugs")
+_CODE_REVIEW_KEYWORDS = (
+    "review",
+    "analyze",
+    "analyse",
+    "audit",
+    "bugs",
+    "security",
+    "static analysis",
+    "test",
+    "ci",
+    "workflow",
+    "actions",
+)
+_DOCS_KEYWORDS = (
+    "readme",
+    "docstring",
+    "docstrings",
+    "documentation",
+    "outdated doc",
+    "outdated docs",
+    "api doc",
+    "explain",
+    "document",
+)
 
 
 def create_supervisor_router_node(
@@ -32,7 +55,7 @@ def create_supervisor_router_node(
 
     Decision precedence:
       1. Explicit caller override (`state['target_agent']`) if registered.
-      2. LLM-based intent classification against the dynamic `AgentRegistry` catalog.
+      2. LLM-based intent classification supporting single-agent or multi-agent plans.
       3. Resilient heuristic fallback if an upstream SLM returns malformed non-JSON text.
     """
 
@@ -41,13 +64,17 @@ def create_supervisor_router_node(
         explicit_target = state.get("target_agent")
         if explicit_target:
             if registry.has(explicit_target):
-                logger.info("Supervisor routing (explicit override) -> %s", explicit_target)
+                logger.info("Supervisor routing (explicit override) -> [%s]", explicit_target)
                 return {
+                    "agent_plan": [explicit_target],
+                    "agent_step": 0,
                     "selected_agent": explicit_target,
                     "routing_reason": f"Explicitly routed to '{explicit_target}' by request.",
                 }
             logger.warning("Explicit target_agent '%s' not found; routing to fallback", explicit_target)
             return {
+                "agent_plan": [],
+                "agent_step": 0,
                 "selected_agent": FALLBACK_ROUTE,
                 "routing_reason": f"Requested agent '{explicit_target}' is not registered.",
             }
@@ -55,6 +82,8 @@ def create_supervisor_router_node(
         latest_prompt = _extract_latest_user_prompt(state)
         if not latest_prompt:
             return {
+                "agent_plan": [],
+                "agent_step": 0,
                 "selected_agent": FALLBACK_ROUTE,
                 "routing_reason": "No user prompt provided to classify.",
             }
@@ -68,26 +97,41 @@ def create_supervisor_router_node(
         try:
             ai_msg = await llm_client.chat(messages=routing_messages, tools=None, temperature=0.0)
             raw_content = str(ai_msg.content or "").strip()
-            selected, reason = _parse_routing_decision(raw_content, registry, latest_prompt)
+            plan, reason = _parse_routing_decision(raw_content, registry, latest_prompt)
         except Exception as exc:
             logger.warning(
                 "Supervisor LLM classification failed (%s); falling back to heuristic routing.",
                 exc,
             )
-            selected, reason = _heuristic_route(latest_prompt, registry)
+            plan, reason = _heuristic_route(latest_prompt, registry)
 
-        logger.info("Supervisor routing -> %s | reason=%s", selected, reason)
+        if not plan:
+            logger.info("Supervisor routing -> fallback | reason=%s", reason)
+            return {
+                "agent_plan": [],
+                "agent_step": 0,
+                "selected_agent": FALLBACK_ROUTE,
+                "routing_reason": reason,
+            }
+
+        selected_label = ",".join(plan)
+        logger.info("Supervisor routing -> %s | reason=%s", plan, reason)
         return {
-            "selected_agent": selected,
+            "agent_plan": plan,
+            "agent_step": 0,
+            "selected_agent": selected_label,
             "routing_reason": reason,
         }
 
     return supervisor_router_node
 
 
-def route_to_selected_agent(state: OrchestratorState) -> str:
-    """Conditional edge function reading the supervisor's decision from state."""
-    return state.get("selected_agent") or FALLBACK_ROUTE
+def route_to_first_agent(state: OrchestratorState) -> str:
+    """Conditional edge selecting the first agent in `agent_plan`, or `fallback`."""
+    plan = state.get("agent_plan") or []
+    if plan:
+        return plan[0]
+    return FALLBACK_ROUTE
 
 
 def _extract_latest_user_prompt(state: OrchestratorState) -> str:
@@ -102,10 +146,12 @@ def _parse_routing_decision(
     raw_text: str,
     registry: AgentRegistry,
     user_prompt: str,
-) -> tuple[str, str]:
-    """Parse strict JSON from the supervisor LLM, with safe fallback on malformed output."""
+) -> tuple[list[str], str]:
+    """
+    Parse strict JSON from the supervisor LLM.
+    Supports both `{"agents": ["a", "b"], "reason": "..."}` and legacy `{"agent": "a", "reason": "..."}`.
+    """
     cleaned = raw_text.strip()
-    # Strip optional markdown code fences (e.g. ```json ... ```)
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -114,12 +160,29 @@ def _parse_routing_decision(
     if json_match:
         try:
             payload = json.loads(json_match.group(0))
-            agent = str(payload.get("agent", "")).strip()
             reason = str(payload.get("reason", "Classified by supervisor.")).strip()
-            if agent == FALLBACK_ROUTE or registry.has(agent):
-                return agent, reason
-            logger.warning("Supervisor returned unknown agent '%s'; using fallback.", agent)
-            return FALLBACK_ROUTE, f"Unrecognized agent '{agent}' selected by classifier."
+
+            raw_candidates: list[str] = []
+            if isinstance(payload.get("agents"), list):
+                raw_candidates = [str(a).strip() for a in payload["agents"] if str(a).strip()]
+            elif payload.get("agent"):
+                raw_candidates = [str(payload["agent"]).strip()]
+
+            if not raw_candidates or raw_candidates == [FALLBACK_ROUTE]:
+                return [], reason
+
+            valid_plan: list[str] = []
+            for candidate in raw_candidates:
+                if candidate == FALLBACK_ROUTE:
+                    continue
+                if registry.has(candidate) and candidate not in valid_plan:
+                    valid_plan.append(candidate)
+
+            if valid_plan:
+                return valid_plan, reason
+
+            logger.warning("Supervisor returned unknown agent(s) %s; using fallback.", raw_candidates)
+            return [], f"Unrecognized agent(s) {raw_candidates} selected by classifier."
         except json.JSONDecodeError:
             pass
 
@@ -127,24 +190,42 @@ def _parse_routing_decision(
     return _heuristic_route(user_prompt, registry)
 
 
-def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[str, str]:
+def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[str], str]:
     """Lightweight deterministic fallback for mock/unstructured SLM outputs."""
     lower = user_prompt.lower()
-    if registry.has("code_analyst"):
-        if _GITHUB_URL_PATTERN.search(user_prompt):
-            return (
-                "code_analyst",
-                "Detected public GitHub repository URL for code analysis.",
-            )
-        if any(keyword in lower for keyword in _CODE_REVIEW_KEYWORDS) and (
-            "github" in lower or "repo" in lower or "code" in lower
-        ):
-            return (
-                "code_analyst",
-                "Detected repository code review intent.",
-            )
+    has_repo_context = bool(
+        _GITHUB_URL_PATTERN.search(user_prompt)
+        or "github" in lower
+        or "repo" in lower
+        or "pr " in lower
+        or "pull request" in lower
+        or "dockerfile" in lower
+        or "docker-compose" in lower
+        or "code" in lower
+    )
+
+    wants_docs = registry.has("documentation_agent") and any(k in lower for k in _DOCS_KEYWORDS)
+    wants_analysis = registry.has("code_analyst") and (
+        any(k in lower for k in _CODE_REVIEW_KEYWORDS) or bool(_GITHUB_URL_PATTERN.search(user_prompt))
+    )
+
+    if has_repo_context and wants_analysis and wants_docs:
+        return (
+            ["code_analyst", "documentation_agent"],
+            "Detected both code/PR review and documentation tasks.",
+        )
+    if wants_docs and has_repo_context:
+        return (
+            ["documentation_agent"],
+            "Detected documentation or explanation intent.",
+        )
+    if wants_analysis and has_repo_context:
+        return (
+            ["code_analyst"],
+            "Detected repository/PR code analysis intent.",
+        )
 
     return (
-        FALLBACK_ROUTE,
+        [],
         "Request does not match any currently registered specialist agent.",
     )

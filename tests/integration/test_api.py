@@ -158,3 +158,80 @@ def test_orchestrate_rejects_unknown_explicit_target_agent(test_settings: Settin
 
     assert resp.status_code == 404
     assert resp.json()["error"] == "AgentNotFoundError"
+
+
+def test_multi_agent_handoff_runs_code_analyst_then_documentation_agent(
+    test_settings: Settings,
+) -> None:
+    fake_llm = FakeLLMClient(
+        [
+            # 1. Supervisor plans sequential handoff
+            AIMessage(
+                content=(
+                    '{"agents": ["code_analyst", "documentation_agent"], '
+                    '"reason": "PR needs both code audit and documentation drift check."}'
+                )
+            ),
+            # 2. CodeAnalyst inspects PR diff
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_pr_1",
+                        "name": "pull_request_read",
+                        "args": {
+                            "method": "get_diff",
+                            "owner": "JunaidUthman",
+                            "repo": "slm-code-analyst-test-repo",
+                            "pullNumber": 1,
+                        },
+                    }
+                ],
+            ),
+            # 3. CodeAnalyst finishes its review
+            AIMessage(content="Found a division-by-zero edge case in `calculate_tax`."),
+            # 4. DocumentationAgent inspects README.md after receiving CodeAnalyst context
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_doc_1",
+                        "name": "get_file_contents",
+                        "args": {
+                            "owner": "JunaidUthman",
+                            "repo": "slm-code-analyst-test-repo",
+                            "path": "README.md",
+                        },
+                    }
+                ],
+            ),
+            # 5. DocumentationAgent finishes doc-drift report
+            AIMessage(content="`README.md` is outdated and missing docs for `calculate_tax`."),
+        ]
+    )
+    fake_mcp = FakeMCPClient(
+        outputs={
+            "pull_request_read": "+def calculate_tax(amount, rate): return amount / rate",
+            "get_file_contents": "# Test Repo\nOld docs.",
+        }
+    )
+
+    app = create_app(settings=test_settings, llm_client=fake_llm, mcp_client=fake_mcp)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat",
+            json={
+                "thread_id": "handoff-thread-1",
+                "prompt": "Review PR #1 on https://github.com/JunaidUthman/slm-code-analyst-test-repo for bugs and flag outdated docs",
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["selected_agent"] == "code_analyst,documentation_agent"
+    assert body["tool_calls_made"] == 2
+    assert "## Code Analyst Agent" in body["response"]
+    assert "## Documentation Agent" in body["response"]
+    assert "division-by-zero" in body["response"]
+    assert "missing docs for `calculate_tax`" in body["response"]
