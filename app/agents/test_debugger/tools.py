@@ -146,8 +146,9 @@ TEST_DEBUG_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": RUN_REPOSITORY_TESTS,
             "description": (
-                "Run the repository's existing test suite inside an isolated sandbox and measure "
-                "baseline test pass/fail results plus line coverage percentage."
+                "Run the repository's existing test suite (Python, Java Maven/Gradle, JS/TS, Go, "
+                "C/C++) inside an isolated sandbox and measure baseline test pass/fail results "
+                "plus line coverage percentage (pytest-cov / JaCoCo / Go cover)."
             ),
             "parameters": {
                 "type": "object",

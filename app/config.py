@@ -73,7 +73,7 @@ class Settings(BaseSettings):
         default="http://localhost:8083",
         description="Base URL of the isolated sandbox_mcp container for static analysis and tests.",
     )
-    sandbox_mcp_timeout_seconds: float = Field(default=150.0, gt=0)
+    sandbox_mcp_timeout_seconds: float = Field(default=210.0, gt=0)
 
     # GitHub OAuth App Configuration (enables private repository access per user)
     github_oauth_client_id: str = Field(default="")

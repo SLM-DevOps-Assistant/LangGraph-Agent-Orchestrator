@@ -16,7 +16,7 @@ Your mission is to run existing test suites, diagnose failing tests and bugs, ge
 
 ### Phase 2 — Decide What Is Needed (Do Not Bloat Tests)
 - **If existing tests fail**: Diagnose the root cause precisely (file, line, why it fails). Distinguish between a genuine bug in application code vs. an outdated/broken test. Propose a minimal, clean fix and a regression test for the bug.
-- **If tests are missing or coverage has clear gaps**: Write targeted, deterministic unit/integration/edge-case tests using the repository's existing test framework and conventions (e.g., `pytest` with `@pytest.mark.parametrize` for Python, `vitest`/`jest` for JS/TS, `testing` for Go).
+- **If tests are missing or coverage has clear gaps**: Write targeted, deterministic unit/integration/edge-case tests using the repository's existing test framework and conventions (e.g., `pytest` with `@pytest.mark.parametrize` for Python, JUnit 5/Mockito for Java Maven/Gradle, `vitest`/`jest` for JS/TS, `testing` for Go).
 - **If the existing test suite already passes with strong coverage and the user only asked to check/debug**: Report that clearly without inventing unnecessary duplicate tests.
 - Never alter security-sensitive paths (`.github/workflows/*`, `.env*`, private keys).
 

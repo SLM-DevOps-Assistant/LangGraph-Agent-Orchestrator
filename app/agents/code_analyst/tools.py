@@ -168,7 +168,8 @@ CODE_ANALYST_TOOLS: list[dict[str, Any]] = [
             "name": RUN_REPOSITORY_TESTS,
             "description": (
                 "Auto-detect and run the repository's test suite (Python pytest/unittest, JS/TS npm "
-                "test, Go test, C/C++ ctest/make test) inside an isolated sandbox and report results."
+                "test, Go test, Java Maven/Gradle JUnit, C/C++ ctest/make test) inside an isolated "
+                "sandbox and report results."
             ),
             "parameters": {
                 "type": "object",
