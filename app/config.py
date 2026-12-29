@@ -21,14 +21,18 @@ class Settings(BaseSettings):
 
     # Service Metadata & Networking
     app_name: str = Field(default="Agent Orchestrator")
-    app_version: str = Field(default="0.1.0")
+    app_version: str = Field(default="0.2.0")
     environment: str = Field(default="development")
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000, ge=1, le=65535)
     debug: bool = Field(default=False)
     log_level: str = Field(default="INFO")
 
-    # Frontend CORS
+    # Frontend URL & CORS
+    frontend_url: str = Field(
+        default="http://localhost:3000",
+        description="Base URL of the frontend application used for OAuth post-login redirects.",
+    )
     cors_origins: str = Field(
         default="http://localhost:3000,http://localhost:5173",
         description="Comma-separated list of allowed frontend origins.",
@@ -42,7 +46,7 @@ class Settings(BaseSettings):
     llm_max_tokens: int = Field(default=4096, ge=64)
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
 
-    # LangGraph Checkpointer (Conversation Memory)
+    # LangGraph Checkpointer & Token Store (Memory or Redis)
     checkpointer_backend: Literal["memory", "redis"] = Field(default="memory")
     redis_url: str = Field(default="redis://localhost:6379")
 
@@ -54,8 +58,8 @@ class Settings(BaseSettings):
     mcp_github_token: str = Field(
         default="",
         description=(
-            "Static read-only GitHub PAT used by V1 public-repo queries when no per-user "
-            "OAuth token is supplied in request metadata."
+            "Fallback read-only GitHub PAT used for public-repo queries when a user "
+            "has not authenticated with GitHub OAuth."
         ),
     )
     mcp_readonly: bool = Field(
@@ -64,14 +68,49 @@ class Settings(BaseSettings):
     )
     mcp_timeout_seconds: float = Field(default=45.0, gt=0)
 
+    # Sandbox MCP Server (Static Analysis & Multi-Language Test Execution on port 8083)
+    sandbox_mcp_url: str = Field(
+        default="http://localhost:8083",
+        description="Base URL of the isolated sandbox_mcp container for static analysis and tests.",
+    )
+    sandbox_mcp_timeout_seconds: float = Field(default=150.0, gt=0)
+
+    # GitHub OAuth App Configuration (enables private repository access per user)
+    github_oauth_client_id: str = Field(default="")
+    github_oauth_client_secret: str = Field(default="")
+    github_oauth_callback_url: str = Field(
+        default="http://localhost:8000/api/v1/auth/github/callback",
+        description="Callback URL registered in your GitHub OAuth App settings.",
+    )
+    github_oauth_scopes: str = Field(
+        default="repo,read:org",
+        description="OAuth scopes requested during GitHub authorization.",
+    )
+    github_oauth_token_ttl_seconds: int = Field(
+        default=86400 * 7,
+        ge=300,
+        description="TTL in seconds for stored user OAuth tokens (default: 7 days).",
+    )
+    token_encryption_key: str = Field(
+        default="",
+        description="Optional secret passphrase/Fernet key used to encrypt OAuth tokens at rest in Redis.",
+    )
+
     # Safety Guardrails
-    max_tool_calls_per_run: int = Field(default=10, ge=1, le=30)
+    max_tool_calls_per_run: int = Field(default=12, ge=1, le=30)
 
     @property
     def cors_origin_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""
         origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
         return origins or ["*"]
+
+    @property
+    def github_oauth_configured(self) -> bool:
+        """Return True when both GitHub OAuth Client ID and Secret are set."""
+        return bool(
+            self.github_oauth_client_id.strip() and self.github_oauth_client_secret.strip()
+        )
 
 
 @lru_cache

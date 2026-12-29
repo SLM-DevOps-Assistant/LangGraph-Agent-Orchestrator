@@ -18,6 +18,7 @@ from app.graph.builder import build_orchestrator_graph
 from app.infrastructure.checkpointer import create_checkpointer
 from app.infrastructure.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
 from app.infrastructure.mcp_client import HTTPMCPClient, MCPClientProtocol
+from app.infrastructure.token_store import TokenStoreProtocol, create_token_store
 
 logger = get_logger("main")
 
@@ -28,6 +29,7 @@ def create_app(
     llm_client: LLMClientProtocol | None = None,
     mcp_client: MCPClientProtocol | None = None,
     registry: AgentRegistry | None = None,
+    token_store: TokenStoreProtocol | None = None,
 ) -> FastAPI:
     """
     Create and configure the Agent Orchestrator FastAPI application.
@@ -40,25 +42,31 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info(
-            "Starting %s v%s | env=%s | checkpointer=%s | llm=%s | github_mcp=%s (readonly=%s)",
+            "Starting %s v%s | env=%s | checkpointer=%s | llm=%s | github_mcp=%s | sandbox_mcp=%s | oauth=%s",
             app_settings.app_name,
             app_settings.app_version,
             app_settings.environment,
             app_settings.checkpointer_backend,
             app_settings.llm_base_url,
             app_settings.mcp_server_url,
-            app_settings.mcp_readonly,
+            app_settings.sandbox_mcp_url,
+            "enabled" if app_settings.github_oauth_configured else "not-configured",
         )
 
         resolved_llm = llm_client or OpenAICompatibleLLMClient(app_settings)
         resolved_mcp = mcp_client or HTTPMCPClient(app_settings)
-        resolved_registry = registry or create_agent_registry(
-            settings=app_settings,
-            llm_client=resolved_llm,
-            mcp_client=resolved_mcp,
-        )
 
-        async with create_checkpointer(app_settings) as checkpointer:
+        async with (
+            create_checkpointer(app_settings) as checkpointer,
+            create_token_store(app_settings) as managed_token_store,
+        ):
+            resolved_token_store = token_store or managed_token_store
+            resolved_registry = registry or create_agent_registry(
+                settings=app_settings,
+                llm_client=resolved_llm,
+                mcp_client=resolved_mcp,
+                token_store=resolved_token_store,
+            )
             compiled_graph = build_orchestrator_graph(
                 registry=resolved_registry,
                 llm_client=resolved_llm,
@@ -67,6 +75,7 @@ def create_app(
 
             app.state.settings = app_settings
             app.state.registry = resolved_registry
+            app.state.token_store = resolved_token_store
             app.state.graph = compiled_graph
 
             logger.info("Agent Orchestrator ready | agents=%s", resolved_registry.list_names())
@@ -86,7 +95,7 @@ def create_app(
         redoc_url="/redoc",
     )
 
-    # Enable CORS for future frontend integration
+    # Enable CORS for frontend integration
     app.add_middleware(
         CORSMiddleware,
         allow_origins=app_settings.cors_origin_list,

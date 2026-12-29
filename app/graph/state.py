@@ -19,7 +19,8 @@ class OrchestratorState(TypedDict):
     - routing_reason: Short justification for the routing decision.
     - tool_call_count: Number of MCP tool invocations executed during the current request.
     - final_response: Final text/Markdown answer returned to the frontend.
-    - metadata: Extensible request context (e.g., user_id, auth tokens in V2).
+    - auth_required: True if an unauthenticated user attempted to access a private repository.
+    - metadata: Extensible non-secret request context (e.g., user_id, UI preferences).
     """
 
     messages: Annotated[list[BaseMessage], add_messages]
@@ -28,4 +29,5 @@ class OrchestratorState(TypedDict):
     routing_reason: str | None
     tool_call_count: int
     final_response: str | None
+    auth_required: bool
     metadata: dict[str, Any]

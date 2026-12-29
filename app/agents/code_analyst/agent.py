@@ -1,7 +1,8 @@
-"""V1 Code Analyst Agent implemented as a self-contained LangGraph subgraph."""
+"""Code Analyst Agent implemented as a self-contained LangGraph subgraph."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -18,14 +19,27 @@ from app.core.logging import get_logger
 from app.graph.state import OrchestratorState
 from app.infrastructure.llm_client import LLMClientProtocol, serialize_messages_for_openai
 from app.infrastructure.mcp_client import MCPClientProtocol
+from app.infrastructure.token_store import TokenStoreProtocol
 
 logger = get_logger("agents.code_analyst")
+
+_AUTH_FAILURE_SIGNALS = (
+    "401",
+    "403",
+    "404",
+    "not found",
+    "unauthorized",
+    "bad credentials",
+    "authentication failed",
+    "could not read username",
+    "repository not found",
+)
 
 
 class CodeAnalystAgent(BaseAgent):
     """
-    Specialist V1 agent dedicated to reviewing public GitHub repositories via the
-    official GitHub MCP Server container (Streamable HTTP on port 8082).
+    Specialist agent dedicated to reviewing GitHub repositories (public and OAuth-authorized
+    private repos) using GitHub MCP + Sandbox MCP tools.
 
     Internal Subgraph Topology:
         START -> analyst_reason -> (has tool calls?) -> analyst_tools -> analyst_reason
@@ -37,29 +51,34 @@ class CodeAnalystAgent(BaseAgent):
         llm_client: LLMClientProtocol,
         mcp_client: MCPClientProtocol,
         *,
-        max_tool_calls: int = 10,
+        token_store: TokenStoreProtocol | None = None,
+        max_tool_calls: int = 12,
     ) -> None:
         self._llm_client = llm_client
         self._mcp_client = mcp_client
+        self._token_store = token_store
         self._max_tool_calls = max_tool_calls
         self._metadata = AgentMetadata(
             name="code_analyst",
-            display_name="Code Analyst Agent (V1)",
+            display_name="Code Analyst Agent",
             description=(
-                "Reviews source code from public GitHub repositories for bugs, security risks, "
-                "maintainability, and code quality, and returns a structured Markdown review."
+                "Reviews GitHub repositories (public or OAuth-connected private repos) for bugs, "
+                "security risks, maintainability, static analysis findings, test results, and "
+                "GitHub Actions CI/CD diagnostics."
             ),
-            version="1.0.0",
+            version="2.0.0",
             capabilities=(
-                "public_github_repo_review",
+                "github_repo_review",
+                "private_repo_oauth_access",
                 "static_code_quality_analysis",
-                "bug_and_security_detection",
+                "multi_language_test_execution",
+                "github_actions_ci_diagnosis",
             ),
             allowed_tools=CODE_ANALYST_ALLOWED_TOOLS,
             routing_examples=(
-                "Review the Python code in https://github.com/owner/repo",
-                "Analyze code quality and potential bugs in https://github.com/org/project",
-                "Audit this public GitHub repository for maintainability issues",
+                "Review the code in https://github.com/owner/repo",
+                "Run static analysis and tests on https://github.com/org/project",
+                "Why did the latest GitHub Actions CI run fail on https://github.com/owner/repo?",
             ),
         )
 
@@ -88,7 +107,7 @@ class CodeAnalystAgent(BaseAgent):
         return builder.compile()
 
     async def _reason_node(self, state: OrchestratorState) -> dict[str, Any]:
-        """Call the SLM/LLM with conversation history and read-only GitHub MCP tools."""
+        """Call the SLM/LLM with conversation history and Code Analyst tools."""
         tool_calls_so_far = state.get("tool_call_count", 0)
         tools_available = (
             CODE_ANALYST_TOOLS if tool_calls_so_far < self._max_tool_calls else None
@@ -117,8 +136,26 @@ class CodeAnalystAgent(BaseAgent):
             "final_response": None if has_tool_calls else (str(ai_message.content) or ""),
         }
 
+    async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
+        """
+        Resolve the end-user's GitHub OAuth token at execution time so raw credentials are
+        never stored inside LangGraph checkpoints.
+        """
+        metadata = state.get("metadata") or {}
+        explicit_token = metadata.get("github_token")
+        if isinstance(explicit_token, str) and explicit_token.strip():
+            return explicit_token.strip(), True
+
+        user_id = metadata.get("user_id")
+        if user_id and self._token_store is not None:
+            record = await self._token_store.get_token(str(user_id))
+            if record is not None:
+                return record.access_token, True
+
+        return None, False
+
     async def _tool_node(self, state: OrchestratorState) -> dict[str, Any]:
-        """Execute read-only tool calls against the GitHub MCP Server container."""
+        """Execute read-only/analysis tool calls concurrently within the per-run call budget."""
         last_message = state["messages"][-1]
         tool_calls = getattr(last_message, "tool_calls", None) or []
 
@@ -127,46 +164,54 @@ class CodeAnalystAgent(BaseAgent):
 
         current_count = state.get("tool_call_count", 0)
         allowed = set(self._metadata.allowed_tools)
-        auth_token = state.get("metadata", {}).get("github_token")
-        tool_messages: list[ToolMessage] = []
+        auth_token, user_has_oauth = await self._resolve_user_token(state)
 
-        for tc in tool_calls:
-            tool_name = tc["name"]
-            tool_args = tc.get("args", {})
-            tool_call_id = tc["id"]
+        executable: list[tuple[int, dict[str, Any]]] = []
+        results: list[ToolMessage | None] = [None] * len(tool_calls)
 
+        for idx, tc in enumerate(tool_calls):
             if current_count >= self._max_tool_calls:
                 logger.warning(
                     "code_analyst: max tool calls reached (%d/%d), blocking '%s'",
                     current_count,
                     self._max_tool_calls,
-                    tool_name,
+                    tc["name"],
                 )
-                tool_messages.append(
-                    ToolMessage(
-                        content=(
-                            "Tool call budget exhausted. Produce the best code review possible "
-                            "with the files already inspected."
-                        ),
-                        tool_call_id=tool_call_id,
-                    )
+                results[idx] = ToolMessage(
+                    content=(
+                        "Tool call budget exhausted. Produce the best code review possible "
+                        "with the information already collected."
+                    ),
+                    tool_call_id=tc["id"],
                 )
-                continue
+            else:
+                current_count += 1
+                executable.append((idx, tc))
 
-            current_count += 1
-            result_str = await self._safe_execute(
-                tool_name=tool_name,
-                tool_args=tool_args,
-                allowed_tools=allowed,
-                auth_token=auth_token,
+        auth_required = bool(state.get("auth_required", False))
+
+        if executable:
+            outputs = await asyncio.gather(
+                *(
+                    self._safe_execute(
+                        tool_name=tc["name"],
+                        tool_args=tc.get("args", {}),
+                        allowed_tools=allowed,
+                        auth_token=auth_token,
+                        user_has_oauth=user_has_oauth,
+                    )
+                    for _, tc in executable
+                )
             )
-            tool_messages.append(
-                ToolMessage(content=result_str, tool_call_id=tool_call_id)
-            )
+            for (idx, tc), (result_str, needs_auth) in zip(executable, outputs, strict=True):
+                if needs_auth:
+                    auth_required = True
+                results[idx] = ToolMessage(content=result_str, tool_call_id=tc["id"])
 
         return {
-            "messages": tool_messages,
+            "messages": [m for m in results if m is not None],
             "tool_call_count": current_count,
+            "auth_required": auth_required,
         }
 
     async def _safe_execute(
@@ -176,10 +221,11 @@ class CodeAnalystAgent(BaseAgent):
         tool_args: dict[str, Any],
         allowed_tools: set[str],
         auth_token: str | None,
-    ) -> str:
-        """Execute a single read-only MCP tool call, returning model-readable errors on failure."""
+        user_has_oauth: bool,
+    ) -> tuple[str, bool]:
+        """Execute a single tool call, returning `(output, auth_required)`."""
         try:
-            return await self._mcp_client.execute_tool(
+            output = await self._mcp_client.execute_tool(
                 tool_name,
                 tool_args,
                 allowed_tools=allowed_tools,
@@ -187,12 +233,34 @@ class CodeAnalystAgent(BaseAgent):
                 auth_token=auth_token,
                 readonly=True,
             )
+            if not user_has_oauth and self._looks_like_private_repo_error(output):
+                hint = (
+                    "\n\n[AUTH_REQUIRED]: This repository could not be accessed without user "
+                    "GitHub OAuth authorization (it may be private). Inform the user they can "
+                    "click the 'Connect GitHub' button to authorize private repository access."
+                )
+                return f"{output}{hint}", True
+            return output, False
         except ToolPermissionError as exc:
             logger.warning("Tool permission denied: %s", exc.message)
-            return f"PermissionError: {exc.message}"
+            return f"PermissionError: {exc.message}", False
         except Exception as exc:
             logger.error("Tool '%s' failed: %s", tool_name, exc, exc_info=True)
-            return f"ToolExecutionError ({tool_name}): {exc}"
+            err_text = f"ToolExecutionError ({tool_name}): {exc}"
+            if not user_has_oauth and self._looks_like_private_repo_error(err_text):
+                return (
+                    f"{err_text}\n[AUTH_REQUIRED]: User needs to connect GitHub OAuth to access "
+                    "private repositories or authenticated GitHub API endpoints.",
+                    True,
+                )
+            return err_text, False
+
+    @staticmethod
+    def _looks_like_private_repo_error(text: str) -> bool:
+        lower = text.lower()
+        if "error" not in lower and "not found" not in lower and "unauthorized" not in lower:
+            return False
+        return any(signal in lower for signal in _AUTH_FAILURE_SIGNALS)
 
     def _should_continue(self, state: OrchestratorState) -> str:
         """Route to tool execution if the latest AI message requested tools."""

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlencode
+
 from fastapi import APIRouter, Request, status
 from langchain_core.messages import HumanMessage
 
@@ -31,7 +33,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     Gateway entrypoint:
       1. Validate optional explicit `target_agent` against the registry.
       2. Invoke the compiled LangGraph orchestrator with `thread_id` checkpointing.
-      3. Return the selected agent, routing reason, final response, and tool metrics.
+      3. Return the selected agent, routing reason, final response, tool metrics, and OAuth hint.
     """
     registry = request.app.state.registry
     graph = request.app.state.graph
@@ -39,9 +41,17 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     if body.target_agent and not registry.has(body.target_agent):
         raise AgentNotFoundError(body.target_agent)
 
+    # Carry non-secret user_id in state metadata so agents resolve OAuth tokens dynamically
+    # from TokenStore without ever persisting raw tokens inside LangGraph checkpoints.
+    metadata = dict(body.metadata)
+    user_id = body.user_id or metadata.get("user_id")
+    if user_id:
+        metadata["user_id"] = str(user_id)
+
     logger.info(
-        "POST /api/v1/orchestrate | thread_id=%s | target_agent=%s",
+        "POST /api/v1/orchestrate | thread_id=%s | user_id=%s | target_agent=%s",
         body.thread_id,
+        user_id or "anonymous",
         body.target_agent or "auto",
     )
 
@@ -53,10 +63,17 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         "routing_reason": None,
         "tool_call_count": 0,
         "final_response": None,
-        "metadata": body.metadata,
+        "auth_required": False,
+        "metadata": metadata,
     }
 
     final_state = await graph.ainvoke(initial_state, config=config)
+
+    auth_required = bool(final_state.get("auth_required", False))
+    auth_url: str | None = None
+    if auth_required:
+        effective_user = str(user_id or body.thread_id)
+        auth_url = f"/api/v1/auth/github/login?{urlencode({'user_id': effective_user})}"
 
     return OrchestrateResponse(
         thread_id=body.thread_id,
@@ -64,4 +81,6 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         routing_reason=final_state.get("routing_reason") or "",
         response=final_state.get("final_response") or "No response generated.",
         tool_calls_made=final_state.get("tool_call_count", 0),
+        auth_required=auth_required,
+        auth_url=auth_url,
     )
