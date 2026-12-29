@@ -105,6 +105,45 @@ async def test_code_analyst_blocks_write_tools() -> None:
 
 
 @pytest.mark.asyncio
+async def test_code_analyst_blocks_actions_trigger_tool() -> None:
+    llm = FakeLLMClient(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_trigger",
+                        "name": "actions_run_trigger",
+                        "args": {"owner": "octocat", "repo": "Hello-World", "workflow_id": "ci.yml"},
+                    }
+                ],
+            ),
+            AIMessage(content="I can only read and diagnose CI runs, not trigger them."),
+        ]
+    )
+    mcp = FakeMCPClient()
+    agent = CodeAnalystAgent(llm_client=llm, mcp_client=mcp, max_tool_calls=5)
+    subgraph = agent.build_subgraph()
+
+    result = await subgraph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Trigger CI on octocat/Hello-World")],
+            "target_agent": None,
+            "selected_agent": "code_analyst",
+            "routing_reason": "Override",
+            "tool_call_count": 0,
+            "final_response": None,
+            "auth_required": False,
+            "metadata": {},
+        }
+    )
+
+    assert len(mcp.calls) == 0
+    tool_msgs = [m for m in result["messages"] if m.type == "tool"]
+    assert "PermissionError" in tool_msgs[0].content
+
+
+@pytest.mark.asyncio
 async def test_code_analyst_enforces_max_tool_calls_cap() -> None:
     llm = FakeLLMClient(
         [

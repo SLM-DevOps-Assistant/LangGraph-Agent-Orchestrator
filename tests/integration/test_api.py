@@ -34,6 +34,11 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
             "get_file_contents",
             "search_code",
             "get_commit",
+            "actions_list",
+            "actions_get",
+            "get_job_logs",
+            "run_static_analysis",
+            "run_repository_tests",
         }
 
 

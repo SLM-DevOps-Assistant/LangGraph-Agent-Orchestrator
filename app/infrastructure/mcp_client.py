@@ -1,4 +1,4 @@
-"""Streamable HTTP client for the official GitHub MCP Server container (Dockerfile.mcp)."""
+"""Multi-server MCP client routing to GitHub MCP (Streamable HTTP) and Sandbox MCP (REST)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from app.core.errors import ToolPermissionError, UpstreamServiceError
 from app.core.logging import get_logger
 
 logger = get_logger("infrastructure.mcp_client")
+
+SANDBOX_TOOLS: frozenset[str] = frozenset({"run_static_analysis", "run_repository_tests"})
 
 
 class MCPClientProtocol(Protocol):
@@ -34,19 +36,22 @@ class MCPClientProtocol(Protocol):
 
 class HTTPMCPClient:
     """
-    Async Streamable HTTP client targeting the `ghcr.io/github/github-mcp-server` container
-    built via `Dockerfile.mcp` (default: http://localhost:8082).
+    Unified async MCP client routing tool calls to the appropriate isolated MCP server:
+      - GitHub MCP (`settings.mcp_server_url`, Streamable HTTP JSON-RPC 2.0 on `:8082`)
+      - Sandbox MCP (`settings.sandbox_mcp_url`, REST `/tools/execute` on `:8083`)
 
     Authentication priority:
-      1. Per-request `auth_token` (e.g., V2 user OAuth token passed via request metadata).
-      2. Service-level `settings.mcp_github_token` (V1 read-only PAT for public repositories).
+      1. Per-user GitHub OAuth `auth_token` resolved from `TokenStore`.
+      2. Fallback read-only `settings.mcp_github_token` (for public repositories).
     """
 
     def __init__(self, settings: Settings) -> None:
-        self._base_url = settings.mcp_server_url.rstrip("/")
+        self._github_base_url = settings.mcp_server_url.rstrip("/")
+        self._sandbox_base_url = settings.sandbox_mcp_url.rstrip("/")
         self._default_token = settings.mcp_github_token.strip()
         self._default_readonly = settings.mcp_readonly
-        self._timeout = settings.mcp_timeout_seconds
+        self._github_timeout = settings.mcp_timeout_seconds
+        self._sandbox_timeout = settings.sandbox_mcp_timeout_seconds
         self._request_ids = itertools.count(1)
 
     async def execute_tool(
@@ -59,9 +64,12 @@ class HTTPMCPClient:
         auth_token: str | None = None,
         readonly: bool = True,
     ) -> str:
-        """Validate agent tool permission and invoke `tools/call` over Streamable HTTP."""
+        """Validate agent tool permission and dispatch to GitHub MCP or Sandbox MCP."""
         if tool_name not in allowed_tools:
             raise ToolPermissionError(tool_name=tool_name, agent_name=agent_name)
+
+        if tool_name in SANDBOX_TOOLS:
+            return await self._execute_sandbox_tool(tool_name, arguments, auth_token=auth_token)
 
         payload = {
             "jsonrpc": "2.0",
@@ -77,8 +85,8 @@ class HTTPMCPClient:
             readonly=readonly or self._default_readonly,
         )
 
-        logger.info("GitHub MCP tools/call -> %s/ | tool=%s", self._base_url, tool_name)
-        raw_text = await self._post_jsonrpc(payload, headers)
+        logger.info("GitHub MCP tools/call -> %s/ | tool=%s", self._github_base_url, tool_name)
+        raw_text = await self._post_github_jsonrpc(payload, headers)
         return self._parse_tool_call_response(raw_text)
 
     async def list_tools(self, *, auth_token: str | None = None) -> list[dict[str, Any]]:
@@ -90,9 +98,43 @@ class HTTPMCPClient:
             "params": {},
         }
         headers = self._build_headers(auth_token=auth_token, readonly=self._default_readonly)
-        raw_text = await self._post_jsonrpc(payload, headers)
+        raw_text = await self._post_github_jsonrpc(payload, headers)
         parsed = self._parse_jsonrpc_or_sse(raw_text)
         return list(parsed.get("result", {}).get("tools", []))
+
+    async def _execute_sandbox_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        auth_token: str | None = None,
+    ) -> str:
+        """Dispatch static analysis or test execution to the isolated Sandbox MCP container."""
+        url = f"{self._sandbox_base_url}/tools/execute"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        # Forward only user OAuth token (or fallback PAT if needed) so private repos can clone
+        effective_token = (auth_token or "").strip()
+        if effective_token:
+            headers["Authorization"] = f"Bearer {effective_token}"
+
+        payload = {"name": tool_name, "arguments": arguments}
+        logger.info("Sandbox MCP call -> %s | tool=%s", url, tool_name)
+
+        try:
+            async with httpx.AsyncClient(timeout=self._sandbox_timeout) as client:
+                response = await client.post(url, json=payload, headers=headers)
+                response.raise_for_status()
+                data = response.json()
+        except httpx.HTTPStatusError as exc:
+            detail = f"HTTP {exc.response.status_code}: {exc.response.text}"
+            logger.error("Sandbox MCP call failed: %s", detail)
+            raise UpstreamServiceError("Sandbox MCP", detail) from exc
+        except Exception as exc:
+            logger.error("Sandbox MCP connection error: %s", exc, exc_info=True)
+            raise UpstreamServiceError("Sandbox MCP", str(exc)) from exc
+
+        result = data.get("result", data)
+        return json.dumps(result, indent=2)
 
     def _build_headers(self, *, auth_token: str | None, readonly: bool) -> dict[str, str]:
         headers = {
@@ -106,10 +148,10 @@ class HTTPMCPClient:
             headers["X-MCP-Readonly"] = "true"
         return headers
 
-    async def _post_jsonrpc(self, payload: dict[str, Any], headers: dict[str, str]) -> str:
-        url = f"{self._base_url}/"
+    async def _post_github_jsonrpc(self, payload: dict[str, Any], headers: dict[str, str]) -> str:
+        url = f"{self._github_base_url}/"
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(timeout=self._github_timeout) as client:
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
                 return response.text
@@ -117,9 +159,8 @@ class HTTPMCPClient:
             if exc.response.status_code == 401:
                 raise UpstreamServiceError(
                     "GitHub MCP",
-                    "HTTP 401 Unauthorized. The official github-mcp-server HTTP container requires "
-                    "a Bearer token header even for public repositories. Set MCP_GITHUB_TOKEN "
-                    "(a read-only public-repo PAT) in .env.",
+                    "HTTP 401 Unauthorized. Connect GitHub OAuth for private repositories "
+                    "or set MCP_GITHUB_TOKEN in .env for public repositories.",
                 ) from exc
             detail = f"HTTP {exc.response.status_code}: {exc.response.text}"
             logger.error("GitHub MCP HTTP call failed: %s", detail)

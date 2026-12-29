@@ -52,3 +52,42 @@ def test_parse_streamable_http_text_and_resource_blocks() -> None:
     assert "successfully downloaded text file" in extracted
     assert "repo://octocat/Hello-World/contents/README.md" in extracted
     assert "# Hello World" in extracted
+
+
+@pytest.mark.asyncio
+async def test_sandbox_tools_route_to_sandbox_server() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    client = HTTPMCPClient(
+        Settings(
+            mcp_server_url="http://github-mcp:8082",
+            sandbox_mcp_url="http://sandbox-mcp:8083",
+        )
+    )
+
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {
+        "success": True,
+        "tool_name": "run_static_analysis",
+        "result": {"complexity": {"max_ccn": 5}},
+    }
+
+    mock_http = AsyncMock()
+    mock_http.post.return_value = fake_resp
+    mock_http.__aenter__.return_value = mock_http
+
+    with patch("app.infrastructure.mcp_client.httpx.AsyncClient", return_value=mock_http):
+        out = await client.execute_tool(
+            "run_static_analysis",
+            {"repo_url": "https://github.com/octocat/Hello-World"},
+            allowed_tools={"run_static_analysis"},
+            agent_name="code_analyst",
+            auth_token="gho_user_token",
+        )
+
+    assert '"max_ccn": 5' in out
+    called_url = mock_http.post.call_args.args[0]
+    called_headers = mock_http.post.call_args.kwargs["headers"]
+    assert called_url == "http://sandbox-mcp:8083/tools/execute"
+    assert called_headers["Authorization"] == "Bearer gho_user_token"
