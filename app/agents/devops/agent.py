@@ -79,14 +79,15 @@ class DevOpsAgent(BaseAgent):
             display_name="DevOps Agent",
             description=(
                 "Generates, audits, and hardens Dockerfiles, docker-compose stacks, GitHub "
-                "Actions CI/CD workflows, and Kubernetes/deployment manifests; validates all "
-                "configs in an isolated sandbox (hadolint, actionlint, YAML, Semgrep IaC); "
-                "and opens PRs on human approval."
+                "Actions & GitLab CI/CD pipelines, and Kubernetes/deployment manifests; searches "
+                "public Docker Hub images and tags (read-only); validates all configs in an "
+                "isolated sandbox (hadolint, actionlint, YAML, Semgrep IaC); and opens PRs/MRs."
             ),
-            version="1.0.0",
+            version="1.1.0",
             capabilities=(
                 "dockerfile_and_compose_generation",
-                "github_actions_cicd_generation",
+                "docker_hub_public_image_and_tag_lookup",
+                "github_actions_and_gitlab_cicd_generation",
                 "kubernetes_and_deployment_readiness",
                 "sandbox_iac_and_ci_validation",
                 "guarded_devops_pr_commit",
@@ -94,7 +95,8 @@ class DevOpsAgent(BaseAgent):
             allowed_tools=DEVOPS_ALLOWED_TOOLS,
             routing_examples=(
                 "Create a hardened Dockerfile, .dockerignore, and docker-compose.yml for https://github.com/owner/repo",
-                "Generate a GitHub Actions CI/CD workflow for https://github.com/owner/repo",
+                "Generate a GitHub Actions or GitLab CI/CD workflow for https://gitlab.com/group/repo",
+                "Check tags for python or eclipse-temurin on Docker Hub",
                 "Audit the Dockerfile and CI workflow in https://github.com/owner/repo and fix any issues",
                 "Prepare Kubernetes deployment manifests and a production readiness checklist for https://github.com/owner/repo",
             ),

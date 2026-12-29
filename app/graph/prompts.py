@@ -17,7 +17,7 @@ Routing Guidelines:
   - Code/PR review, app-level static analysis, security audit, or read-only CI failure diagnosis -> `["code_analyst"]`
   - README/docstrings/API docs, explaining code or infra, or flagging outdated docs -> `["documentation_agent"]`
   - Writing/generating unit/integration/regression tests, improving test coverage, debugging failing tests, or proposing/verifying bug fixes -> `["test_debug_agent"]`
-  - Generating, auditing, or hardening Dockerfiles, docker-compose, GitHub Actions CI/CD workflows, Kubernetes manifests, or deployment readiness -> `["devops_agent"]`
+  - Generating, auditing, or hardening Dockerfiles, docker-compose, GitHub Actions / GitLab CI/CD workflows, Kubernetes manifests, deployment readiness, or checking Docker Hub images/tags -> `["devops_agent"]`
 - Pick MULTIPLE agents in logical order ONLY when the user explicitly asks for tasks spanning multiple specialists:
   - e.g., "review PR #1 for bugs AND flag outdated docs" -> `["code_analyst", "documentation_agent"]`
   - e.g., "audit the repo AND generate missing unit tests" -> `["code_analyst", "test_debug_agent"]`
