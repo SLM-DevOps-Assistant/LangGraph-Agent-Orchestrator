@@ -166,7 +166,10 @@ class CodeAnalystAgent(BaseAgent):
 
         current_count = state.get("tool_call_count", 0)
         allowed = set(self._metadata.allowed_tools)
-        auth_token, user_has_oauth = await self._resolve_user_token(state)
+        provider = detect_vcs_provider(state["messages"])
+        auth_token, user_has_oauth = await resolve_provider_token(
+            state, self._token_store, provider
+        )
 
         executable: list[tuple[int, dict[str, Any]]] = []
         results: list[ToolMessage | None] = [None] * len(tool_calls)
@@ -191,6 +194,7 @@ class CodeAnalystAgent(BaseAgent):
                 executable.append((idx, tc))
 
         auth_required = bool(state.get("auth_required", False))
+        auth_provider = state.get("auth_provider")
 
         if executable:
             outputs = await asyncio.gather(
@@ -201,6 +205,7 @@ class CodeAnalystAgent(BaseAgent):
                         allowed_tools=allowed,
                         auth_token=auth_token,
                         user_has_oauth=user_has_oauth,
+                        provider=provider,
                     )
                     for _, tc in executable
                 )
@@ -208,12 +213,14 @@ class CodeAnalystAgent(BaseAgent):
             for (idx, tc), (result_str, needs_auth) in zip(executable, outputs, strict=True):
                 if needs_auth:
                     auth_required = True
+                    auth_provider = provider
                 results[idx] = ToolMessage(content=result_str, tool_call_id=tc["id"])
 
         return {
             "messages": [m for m in results if m is not None],
             "tool_call_count": current_count,
             "auth_required": auth_required,
+            "auth_provider": auth_provider,
         }
 
     async def _safe_execute(
@@ -224,8 +231,10 @@ class CodeAnalystAgent(BaseAgent):
         allowed_tools: set[str],
         auth_token: str | None,
         user_has_oauth: bool,
+        provider: str = "github",
     ) -> tuple[str, bool]:
         """Execute a single tool call, returning `(output, auth_required)`."""
+        provider_label = "GitLab" if provider == "gitlab" else "GitHub"
         try:
             output = await self._mcp_client.execute_tool(
                 tool_name,
@@ -237,9 +246,10 @@ class CodeAnalystAgent(BaseAgent):
             )
             if not user_has_oauth and self._looks_like_private_repo_error(output):
                 hint = (
-                    "\n\n[AUTH_REQUIRED]: This repository could not be accessed without user "
-                    "GitHub OAuth authorization (it may be private). Inform the user they can "
-                    "click the 'Connect GitHub' button to authorize private repository access."
+                    f"\n\n[AUTH_REQUIRED]: This repository could not be accessed without user "
+                    f"{provider_label} OAuth authorization (it may be private). Inform the user "
+                    f"they can click the 'Connect {provider_label}' button to authorize private "
+                    f"{provider_label} repository access."
                 )
                 return f"{output}{hint}", True
             return output, False
@@ -251,8 +261,8 @@ class CodeAnalystAgent(BaseAgent):
             err_text = f"ToolExecutionError ({tool_name}): {exc}"
             if not user_has_oauth and self._looks_like_private_repo_error(err_text):
                 return (
-                    f"{err_text}\n[AUTH_REQUIRED]: User needs to connect GitHub OAuth to access "
-                    "private repositories or authenticated GitHub API endpoints.",
+                    f"{err_text}\n[AUTH_REQUIRED]: User needs to connect {provider_label} OAuth "
+                    f"to access private {provider_label} repositories.",
                     True,
                 )
             return err_text, False

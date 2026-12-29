@@ -14,7 +14,8 @@ class DocumentArtifact(BaseModel):
     filename: str = Field(..., description="File path inside the repository (e.g. README.md).")
     content: str = Field(..., description="Raw Markdown content of the document.")
     language: str = Field(default="markdown", description="Content format (typically 'markdown').")
-    owner: str | None = Field(default=None, description="GitHub repository owner.")
+    provider: str = Field(default="github", description="VCS provider ('github' or 'gitlab').")
+    owner: str | None = Field(default=None, description="Repository owner or GitLab namespace.")
     repo: str | None = Field(default=None, description="GitHub repository name.")
     branch: str = Field(default="main", description="Target branch for this document.")
     committed: bool = Field(default=False, description="True if already committed to GitHub.")
@@ -66,7 +67,11 @@ class OrchestrateResponse(BaseModel):
     tool_calls_made: int = Field(default=0, ge=0, description="Number of MCP tool invocations executed.")
     auth_required: bool = Field(
         default=False,
-        description="True when the requested operation requires GitHub OAuth authorization.",
+        description="True when the requested operation requires GitHub or GitLab OAuth authorization.",
+    )
+    auth_provider: str | None = Field(
+        default=None,
+        description="VCS OAuth provider required when `auth_required` is True ('github' or 'gitlab').",
     )
     auth_url: str | None = Field(
         default=None,

@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Request, status
 from langchain_core.messages import HumanMessage
 
+from app.agents.shared_tools import detect_vcs_provider
 from app.core.errors import AgentNotFoundError
 from app.core.logging import get_logger
 from app.schemas.orchestrator import DocumentArtifact, OrchestrateRequest, OrchestrateResponse
@@ -68,16 +69,21 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         "tool_call_count": 0,
         "final_response": None,
         "auth_required": False,
+        "auth_provider": None,
         "metadata": metadata,
     }
 
     final_state = await graph.ainvoke(initial_state, config=config)
 
     auth_required = bool(final_state.get("auth_required", False))
+    auth_provider: str | None = None
     auth_url: str | None = None
     if auth_required:
+        auth_provider = str(
+            final_state.get("auth_provider") or detect_vcs_provider(final_state.get("messages") or [])
+        )
         effective_user = str(user_id or body.thread_id)
-        auth_url = f"/api/v1/auth/github/login?{urlencode({'user_id': effective_user})}"
+        auth_url = f"/api/v1/auth/{auth_provider}/login?{urlencode({'user_id': effective_user})}"
 
     raw_artifacts = final_state.get("artifacts") or []
     artifacts = [
@@ -93,6 +99,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         response=final_state.get("final_response") or "No response generated.",
         tool_calls_made=final_state.get("tool_call_count", 0),
         auth_required=auth_required,
+        auth_provider=auth_provider,
         auth_url=auth_url,
         artifacts=artifacts,
     )

@@ -179,7 +179,10 @@ class DocumentationAgent(BaseAgent):
 
         current_count = state.get("tool_call_count", 0)
         allowed = set(self._metadata.allowed_tools)
-        auth_token, user_has_oauth = await self._resolve_user_token(state)
+        provider = detect_vcs_provider(state["messages"])
+        auth_token, user_has_oauth = await resolve_provider_token(
+            state, self._token_store, provider
+        )
 
         executable: list[tuple[int, dict[str, Any]]] = []
         results: list[ToolMessage | None] = [None] * len(tool_calls)
@@ -198,6 +201,7 @@ class DocumentationAgent(BaseAgent):
                 executable.append((idx, tc))
 
         auth_required = bool(state.get("auth_required", False))
+        auth_provider = state.get("auth_provider")
         new_artifacts: list[dict[str, Any]] = []
 
         # If any write tool is in the batch, execute sequentially so branch -> file -> PR ordering holds.
@@ -213,6 +217,7 @@ class DocumentationAgent(BaseAgent):
                             allowed_tools=allowed,
                             auth_token=auth_token,
                             user_has_oauth=user_has_oauth,
+                            provider=provider,
                         )
                     )
             else:
@@ -224,6 +229,7 @@ class DocumentationAgent(BaseAgent):
                             allowed_tools=allowed,
                             auth_token=auth_token,
                             user_has_oauth=user_has_oauth,
+                            provider=provider,
                         )
                         for _, tc in executable
                     )
@@ -232,6 +238,7 @@ class DocumentationAgent(BaseAgent):
             for (idx, tc), (result_str, needs_auth, artifact) in zip(executable, outputs, strict=True):
                 if needs_auth:
                     auth_required = True
+                    auth_provider = provider
                 if artifact is not None:
                     new_artifacts.append(artifact)
                 results[idx] = ToolMessage(content=result_str, tool_call_id=tc["id"])
@@ -240,6 +247,7 @@ class DocumentationAgent(BaseAgent):
             "messages": [m for m in results if m is not None],
             "tool_call_count": current_count,
             "auth_required": auth_required,
+            "auth_provider": auth_provider,
         }
         if new_artifacts:
             delta["artifacts"] = new_artifacts
@@ -253,8 +261,10 @@ class DocumentationAgent(BaseAgent):
         allowed_tools: set[str],
         auth_token: str | None,
         user_has_oauth: bool,
+        provider: str = "github",
     ) -> tuple[str, bool, dict[str, Any] | None]:
         """Execute a tool call and return `(output_text, auth_required, optional_artifact)`."""
+        provider_label = "GitLab" if provider == "gitlab" else "GitHub"
         # 1. Local UI artifact staging (never touches GitHub)
         if tool_name == PRESENT_DOCUMENT_ARTIFACT:
             filename = str(tool_args.get("filename") or "README.md").strip()
@@ -296,8 +306,9 @@ class DocumentationAgent(BaseAgent):
         if is_write:
             if not user_has_oauth or not auth_token:
                 return (
-                    "[AUTH_REQUIRED]: Committing documentation to GitHub requires the user's own "
-                    "GitHub OAuth account. Ask the user to click 'Connect GitHub' and then confirm.",
+                    f"[AUTH_REQUIRED]: Committing documentation to {provider_label} requires the "
+                    f"user's own {provider_label} OAuth account. Ask the user to click "
+                    f"'Connect {provider_label}' and then confirm.",
                     True,
                     None,
                 )
@@ -373,9 +384,10 @@ class DocumentationAgent(BaseAgent):
 
             if not user_has_oauth and self._looks_like_private_repo_error(output):
                 hint = (
-                    "\n\n[AUTH_REQUIRED]: This repository could not be accessed without user "
-                    "GitHub OAuth authorization (it may be private). Inform the user they can "
-                    "click the 'Connect GitHub' button to authorize private repository access."
+                    f"\n\n[AUTH_REQUIRED]: This repository could not be accessed without user "
+                    f"{provider_label} OAuth authorization (it may be private). Inform the user "
+                    f"they can click the 'Connect {provider_label}' button to authorize private "
+                    f"{provider_label} repository access."
                 )
                 return f"{output}{hint}", True, artifact
 
@@ -388,8 +400,8 @@ class DocumentationAgent(BaseAgent):
             err_text = f"ToolExecutionError ({tool_name}): {exc}"
             if not user_has_oauth and self._looks_like_private_repo_error(err_text):
                 return (
-                    f"{err_text}\n[AUTH_REQUIRED]: User needs to connect GitHub OAuth to access "
-                    "private repositories.",
+                    f"{err_text}\n[AUTH_REQUIRED]: User needs to connect {provider_label} OAuth "
+                    f"to access private {provider_label} repositories.",
                     True,
                     None,
                 )

@@ -142,3 +142,48 @@ def test_gitlab_oauth_status_and_atomic_mr_commit(test_settings: Settings) -> No
         disc = client.post("/api/v1/auth/gitlab/disconnect", params={"user_id": "u1"})
         assert disc.status_code == 200
         assert disc.json()["disconnected"] is True
+
+
+def test_private_gitlab_repo_returns_gitlab_auth_provider_and_login_url(
+    test_settings: Settings,
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    fake_llm = FakeLLMClient(
+        [
+            AIMessage(content='{"agents": ["code_analyst"], "reason": "GitLab repo review."}'),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_gl_priv",
+                        "name": "gitlab_get_repository_tree",
+                        "args": {"project_path": "myuser/private-proj"},
+                    }
+                ],
+            ),
+            AIMessage(content="Please click Connect GitLab to authorize access."),
+        ]
+    )
+    fake_mcp = FakeMCPClient(
+        outputs={
+            "gitlab_get_repository_tree": '{"status": "error", "http_status": 404, "error": "GitLab API error (404): Project Not Found"}'
+        }
+    )
+    app = create_app(settings=test_settings, llm_client=fake_llm, mcp_client=fake_mcp)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/chat",
+            json={
+                "thread_id": "gl-priv-1",
+                "user_id": "u-gl-1",
+                "prompt": "Review https://gitlab.com/myuser/private-proj",
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["auth_required"] is True
+    assert body["auth_provider"] == "gitlab"
+    assert "/api/v1/auth/gitlab/login" in body["auth_url"]

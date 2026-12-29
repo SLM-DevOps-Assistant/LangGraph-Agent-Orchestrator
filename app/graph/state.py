@@ -66,4 +66,5 @@ class OrchestratorState(TypedDict):
     tool_call_count: int
     final_response: str | None
     auth_required: bool
+    auth_provider: str | None
     metadata: dict[str, Any]
