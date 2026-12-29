@@ -76,6 +76,7 @@ def create_app(
             app.state.settings = app_settings
             app.state.registry = resolved_registry
             app.state.token_store = resolved_token_store
+            app.state.mcp_client = resolved_mcp
             app.state.graph = compiled_graph
 
             logger.info("Agent Orchestrator ready | agents=%s", resolved_registry.list_names())

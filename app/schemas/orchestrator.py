@@ -7,6 +7,21 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class DocumentArtifact(BaseModel):
+    """Structured Markdown/documentation artifact rendered with Preview/Code toggle in the UI."""
+
+    id: str = Field(..., description="Stable identifier for this artifact (e.g. owner/repo/README.md).")
+    filename: str = Field(..., description="File path inside the repository (e.g. README.md).")
+    content: str = Field(..., description="Raw Markdown content of the document.")
+    language: str = Field(default="markdown", description="Content format (typically 'markdown').")
+    owner: str | None = Field(default=None, description="GitHub repository owner.")
+    repo: str | None = Field(default=None, description="GitHub repository name.")
+    branch: str = Field(default="main", description="Target branch for this document.")
+    committed: bool = Field(default=False, description="True if already committed to GitHub.")
+    commit_url: str | None = Field(default=None, description="GitHub URL of the commit, if committed.")
+    pr_url: str | None = Field(default=None, description="GitHub URL of the opened PR, if any.")
+
+
 class OrchestrateRequest(BaseModel):
     """Incoming prompt request from the frontend or API client."""
 
@@ -51,11 +66,15 @@ class OrchestrateResponse(BaseModel):
     tool_calls_made: int = Field(default=0, ge=0, description="Number of MCP tool invocations executed.")
     auth_required: bool = Field(
         default=False,
-        description="True when the requested repository appears private and the user should connect GitHub OAuth.",
+        description="True when the requested operation requires GitHub OAuth authorization.",
     )
     auth_url: str | None = Field(
         default=None,
         description="OAuth initiation URL to present when `auth_required` is True.",
+    )
+    artifacts: list[DocumentArtifact] = Field(
+        default_factory=list,
+        description="Generated or committed documentation artifacts for interactive Preview/Code display.",
     )
 
 

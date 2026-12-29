@@ -82,7 +82,7 @@ class HTTPMCPClient:
         }
         headers = self._build_headers(
             auth_token=auth_token,
-            readonly=readonly or self._default_readonly,
+            readonly=readonly,
         )
 
         logger.info("GitHub MCP tools/call -> %s/ | tool=%s", self._github_base_url, tool_name)

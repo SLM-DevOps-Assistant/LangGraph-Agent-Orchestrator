@@ -51,6 +51,10 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
             "get_commit",
             "list_pull_requests",
             "pull_request_read",
+            "present_document_artifact",
+            "create_branch",
+            "create_or_update_file",
+            "create_pull_request",
         }
 
 
@@ -235,3 +239,85 @@ def test_multi_agent_handoff_runs_code_analyst_then_documentation_agent(
     assert "## Documentation Agent" in body["response"]
     assert "division-by-zero" in body["response"]
     assert "missing docs for `calculate_tax`" in body["response"]
+
+
+def test_docs_commit_endpoint_enforces_oauth_and_commits_readme(test_settings: Settings) -> None:
+    import asyncio
+
+    from app.infrastructure.token_store import GitHubTokenRecord, InMemoryTokenStore
+
+    store = InMemoryTokenStore()
+    fake_mcp = FakeMCPClient(
+        outputs={
+            "create_branch": '{"ref": "refs/heads/docs/update-readme"}',
+            "get_file_contents": "successfully downloaded text file (SHA: 1111111111111111111111111111111111111111)",
+            "create_or_update_file": '{"commit": {"html_url": "https://github.com/JunaidUthman/demo/commit/abc123"}}',
+            "create_pull_request": '{"html_url": "https://github.com/JunaidUthman/demo/pull/2"}',
+        }
+    )
+    app = create_app(
+        settings=test_settings,
+        llm_client=FakeLLMClient([]),
+        mcp_client=fake_mcp,
+        token_store=store,
+    )
+
+    with TestClient(app) as client:
+        # 1. Refuses non-documentation path
+        bad_path = client.post(
+            "/api/v1/docs/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "path": "src/app.py",
+                "content": "bad",
+            },
+        )
+        assert bad_path.status_code == 403
+
+        # 2. Refuses unauthenticated user
+        no_auth = client.post(
+            "/api/v1/docs/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "path": "README.md",
+                "content": "# Demo",
+            },
+        )
+        assert no_auth.status_code == 401
+
+        # 3. Succeeds once OAuth token is stored
+        asyncio.run(
+            store.save_token(
+                "u1",
+                GitHubTokenRecord(access_token="gho_live_token", login="JunaidUthman"),
+            )
+        )
+        ok = client.post(
+            "/api/v1/docs/commit",
+            json={
+                "user_id": "u1",
+                "owner": "JunaidUthman",
+                "repo": "demo",
+                "path": "README.md",
+                "content": "# Demo\nUpdated!",
+                "branch": "docs/update-readme",
+                "base_branch": "main",
+                "create_new_branch": True,
+                "open_pr": True,
+                "commit_message": "update readme documentation",
+            },
+        )
+
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["committed"] is True
+    assert body["commit_url"] == "https://github.com/JunaidUthman/demo/commit/abc123"
+    assert body["pr_url"] == "https://github.com/JunaidUthman/demo/pull/2"
+    # Verify write tools passed readonly=False and auto-fetched existing SHA
+    write_call = next(c for c in fake_mcp.calls if c["tool_name"] == "create_or_update_file")
+    assert write_call["readonly"] is False
+    assert write_call["arguments"]["sha"] == "1111111111111111111111111111111111111111"

@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage
 
 from app.core.errors import AgentNotFoundError
 from app.core.logging import get_logger
-from app.schemas.orchestrator import OrchestrateRequest, OrchestrateResponse
+from app.schemas.orchestrator import DocumentArtifact, OrchestrateRequest, OrchestrateResponse
 
 logger = get_logger("api.v1.orchestrate")
 router = APIRouter(prefix="/api/v1", tags=["Orchestrator Gateway"])
@@ -63,6 +63,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         "agent_plan": [],
         "agent_step": 0,
         "agent_outputs": [],
+        "artifacts": [],
         "routing_reason": None,
         "tool_call_count": 0,
         "final_response": None,
@@ -78,6 +79,13 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         effective_user = str(user_id or body.thread_id)
         auth_url = f"/api/v1/auth/github/login?{urlencode({'user_id': effective_user})}"
 
+    raw_artifacts = final_state.get("artifacts") or []
+    artifacts = [
+        DocumentArtifact.model_validate(item)
+        for item in raw_artifacts
+        if isinstance(item, dict) and item.get("content")
+    ]
+
     return OrchestrateResponse(
         thread_id=body.thread_id,
         selected_agent=final_state.get("selected_agent") or "fallback",
@@ -86,4 +94,5 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         tool_calls_made=final_state.get("tool_call_count", 0),
         auth_required=auth_required,
         auth_url=auth_url,
+        artifacts=artifacts,
     )

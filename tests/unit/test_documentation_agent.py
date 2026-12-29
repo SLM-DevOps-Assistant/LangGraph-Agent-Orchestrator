@@ -117,3 +117,153 @@ async def test_documentation_agent_blocks_sandbox_and_write_tools() -> None:
     assert len(mcp.calls) == 0
     tool_msgs = [m for m in result["messages"] if m.type == "tool"]
     assert "PermissionError" in tool_msgs[0].content
+
+
+@pytest.mark.asyncio
+async def test_documentation_agent_stages_readme_artifact_without_committing() -> None:
+    llm = FakeLLMClient(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_stage",
+                        "name": "present_document_artifact",
+                        "args": {
+                            "filename": "README.md",
+                            "owner": "JunaidUthman",
+                            "repo": "demo",
+                            "branch": "main",
+                            "content": "# Demo Project\n\n## Usage\nRun `pytest`.",
+                        },
+                    }
+                ],
+            ),
+            AIMessage(content="I drafted an updated README.md. Would you like me to commit it?"),
+        ]
+    )
+    mcp = FakeMCPClient()
+    agent = DocumentationAgent(llm_client=llm, mcp_client=mcp, max_tool_calls=6)
+    subgraph = agent.build_subgraph()
+
+    result = await subgraph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Create a README for JunaidUthman/demo")],
+            "target_agent": None,
+            "selected_agent": "documentation_agent",
+            "agent_plan": ["documentation_agent"],
+            "agent_step": 0,
+            "agent_outputs": [],
+            "artifacts": [],
+            "routing_reason": "README generation",
+            "tool_call_count": 0,
+            "final_response": None,
+            "auth_required": False,
+            "metadata": {},
+        }
+    )
+
+    assert len(mcp.calls) == 0  # Staging must NOT call GitHub write tools
+    assert len(result["artifacts"]) == 1
+    assert result["artifacts"][0]["filename"] == "README.md"
+    assert result["artifacts"][0]["committed"] is False
+    assert "# Demo Project" in result["artifacts"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_documentation_agent_blocks_writing_source_code_files() -> None:
+    llm = FakeLLMClient(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_bad_path",
+                        "name": "create_or_update_file",
+                        "args": {
+                            "owner": "JunaidUthman",
+                            "repo": "demo",
+                            "path": "src/app.py",
+                            "content": "print('hacked')",
+                            "message": "bad edit",
+                            "branch": "docs/readme",
+                        },
+                    }
+                ],
+            ),
+            AIMessage(content="I can only write Markdown documentation files."),
+        ]
+    )
+    mcp = FakeMCPClient()
+    agent = DocumentationAgent(llm_client=llm, mcp_client=mcp, max_tool_calls=6)
+    subgraph = agent.build_subgraph()
+
+    result = await subgraph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Edit src/app.py")],
+            "target_agent": None,
+            "selected_agent": "documentation_agent",
+            "agent_plan": ["documentation_agent"],
+            "agent_step": 0,
+            "agent_outputs": [],
+            "artifacts": [],
+            "routing_reason": "Override",
+            "tool_call_count": 0,
+            "final_response": None,
+            "auth_required": False,
+            "metadata": {"github_token": "gho_user_token"},
+        }
+    )
+
+    assert len(mcp.calls) == 0
+    tool_msgs = [m for m in result["messages"] if m.type == "tool"]
+    assert "PermissionError" in tool_msgs[0].content
+
+
+@pytest.mark.asyncio
+async def test_documentation_agent_requires_oauth_to_commit_readme() -> None:
+    llm = FakeLLMClient(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_commit_no_auth",
+                        "name": "create_or_update_file",
+                        "args": {
+                            "owner": "JunaidUthman",
+                            "repo": "demo",
+                            "path": "README.md",
+                            "content": "# Demo",
+                            "message": "update readme",
+                            "branch": "docs/readme",
+                        },
+                    }
+                ],
+            ),
+            AIMessage(content="Please connect GitHub first so I can commit the README."),
+        ]
+    )
+    mcp = FakeMCPClient()
+    agent = DocumentationAgent(llm_client=llm, mcp_client=mcp, max_tool_calls=6)
+    subgraph = agent.build_subgraph()
+
+    result = await subgraph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Commit README.md to JunaidUthman/demo")],
+            "target_agent": None,
+            "selected_agent": "documentation_agent",
+            "agent_plan": ["documentation_agent"],
+            "agent_step": 0,
+            "agent_outputs": [],
+            "artifacts": [],
+            "routing_reason": "Commit README",
+            "tool_call_count": 0,
+            "final_response": None,
+            "auth_required": False,
+            "metadata": {},
+        }
+    )
+
+    assert len(mcp.calls) == 0
+    assert result["auth_required"] is True
