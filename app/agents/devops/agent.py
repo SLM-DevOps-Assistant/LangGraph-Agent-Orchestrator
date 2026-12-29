@@ -266,6 +266,15 @@ class DevOpsAgent(BaseAgent):
         user_has_oauth: bool,
         existing_artifacts: list[dict[str, Any]],
     ) -> tuple[str, bool, list[dict[str, Any]]]:
+        if "raw_arguments" in tool_args and len(tool_args) == 1:
+            return (
+                f"ToolError ({tool_name}): Your tool call JSON arguments were truncated or invalid. "
+                "Keep file contents concise (avoid long comment banners or fabricated 40-char commit "
+                "SHAs) and retry with valid JSON arguments.",
+                False,
+                [],
+            )
+
         is_write = tool_name in DEVOPS_WRITE_TOOLS
 
         if is_write:

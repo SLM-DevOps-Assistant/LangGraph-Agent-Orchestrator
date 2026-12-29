@@ -272,6 +272,14 @@ class TestDebuggerAgent(BaseAgent):
         existing_artifacts: list[dict[str, Any]],
     ) -> tuple[str, bool, list[dict[str, Any]]]:
         """Execute a tool call with OAuth + path safety guards."""
+        if "raw_arguments" in tool_args and len(tool_args) == 1:
+            return (
+                f"ToolError ({tool_name}): Your tool call JSON arguments were truncated or invalid. "
+                "Keep file contents concise and retry with valid JSON arguments.",
+                False,
+                [],
+            )
+
         is_write = tool_name in TEST_DEBUG_WRITE_TOOLS
 
         if is_write:
