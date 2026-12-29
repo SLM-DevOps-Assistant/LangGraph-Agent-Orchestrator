@@ -27,9 +27,11 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
         catalog = client.get("/api/v1/agents")
         assert catalog.status_code == 200
         c_body = catalog.json()
-        assert c_body["count"] == 1
-        assert c_body["agents"][0]["name"] == "code_analyst"
-        assert set(c_body["agents"][0]["allowed_tools"]) == {
+        assert c_body["count"] == 2
+        by_name = {agent["name"]: agent for agent in c_body["agents"]}
+        assert "code_analyst" in by_name
+        assert "documentation_agent" in by_name
+        assert set(by_name["code_analyst"]["allowed_tools"]) == {
             "get_repository_tree",
             "get_file_contents",
             "search_code",
@@ -41,6 +43,14 @@ def test_health_and_agent_catalog(test_settings: Settings) -> None:
             "get_job_logs",
             "run_static_analysis",
             "run_repository_tests",
+        }
+        assert set(by_name["documentation_agent"]["allowed_tools"]) == {
+            "get_repository_tree",
+            "get_file_contents",
+            "search_code",
+            "get_commit",
+            "list_pull_requests",
+            "pull_request_read",
         }
 
 

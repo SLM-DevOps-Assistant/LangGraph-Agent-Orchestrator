@@ -133,9 +133,20 @@ class CodeAnalystAgent(BaseAgent):
         )
 
         has_tool_calls = bool(ai_message.tool_calls)
+        if has_tool_calls:
+            return {"messages": [ai_message]}
+
+        content = str(ai_message.content) or ""
         return {
             "messages": [ai_message],
-            "final_response": None if has_tool_calls else (str(ai_message.content) or ""),
+            "final_response": content,
+            "agent_outputs": [
+                {
+                    "agent": self._metadata.name,
+                    "display_name": self._metadata.display_name,
+                    "content": content,
+                }
+            ],
         }
 
     async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
