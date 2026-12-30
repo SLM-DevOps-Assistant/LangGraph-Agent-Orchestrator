@@ -26,6 +26,7 @@ from app.agents.shared_tools import (
 from app.api.v1.endpoints.auth import gitlab_token_key
 from app.core.logging import get_logger
 from app.core.session import resolve_user_id
+from app.security import OutputGuard, SecretScanner
 
 logger = get_logger("api.v1.docs")
 router = APIRouter(prefix="/api/v1/docs", tags=["Documentation Commits"])
@@ -119,6 +120,29 @@ async def commit_document(body: CommitDocRequest, request: Request) -> CommitDoc
     effective_user_id = await resolve_user_id(
         request, explicit_user_id=body.user_id, require_when_open=True
     )
+
+    settings = getattr(request.app.state, "settings", None)
+    output_guard = OutputGuard(
+        enabled=settings.security_output_guard_enabled if settings else True,
+        secret_scanner=SecretScanner(
+            enabled=settings.security_secret_scanner_enabled if settings else True
+        ),
+    )
+    violation = output_guard.validate_commit_file(body.path.strip(), body.content)
+    if violation:
+        db = getattr(request.app.state, "database", None)
+        if db is not None and db.enabled:
+            await db.record_audit(
+                user_id=effective_user_id,
+                event_type="security_commit_blocked",
+                repo=f"{body.owner}/{body.repo}",
+                prompt_preview=violation[:200],
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=violation,
+        )
     token_key = (
         gitlab_token_key(effective_user_id) if body.provider == "gitlab" else effective_user_id
     )

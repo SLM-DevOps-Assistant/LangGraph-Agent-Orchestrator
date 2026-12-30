@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from app.config import Settings
 from app.core.errors import UpstreamServiceError
 from app.core.logging import get_logger
+from app.security.prompt_guard import UNTRUSTED_DATA_SECURITY_POLICY
 
 logger = get_logger("infrastructure.llm_client")
 
@@ -156,7 +157,12 @@ def serialize_messages_for_openai(
     Convert LangChain messages into OpenAI Chat Completions dicts, preserving
     tool_calls on assistant turns and tool_call_id on tool results.
     """
-    serialized: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    effective_system_prompt = (
+        system_prompt
+        if "[SECURITY POLICY" in system_prompt
+        else f"{system_prompt}{UNTRUSTED_DATA_SECURITY_POLICY}"
+    )
+    serialized: list[dict[str, Any]] = [{"role": "system", "content": effective_system_prompt}]
 
     for msg in messages:
         if isinstance(msg, SystemMessage):

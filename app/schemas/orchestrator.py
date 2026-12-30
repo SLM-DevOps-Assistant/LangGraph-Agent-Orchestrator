@@ -57,6 +57,15 @@ class OrchestrateRequest(BaseModel):
     )
 
 
+class SecurityAdvisory(BaseModel):
+    """Non-fatal security warning surfaced alongside an agent response."""
+
+    code: str
+    severity: str
+    message: str
+    location: str | None = None
+
+
 class OrchestrateResponse(BaseModel):
     """Structured gateway response returned to the frontend."""
 
@@ -80,6 +89,10 @@ class OrchestrateResponse(BaseModel):
     artifacts: list[DocumentArtifact] = Field(
         default_factory=list,
         description="Generated or committed documentation artifacts for interactive Preview/Code display.",
+    )
+    security_warnings: list[SecurityAdvisory] = Field(
+        default_factory=list,
+        description="Security warnings or secret-redaction notices emitted by output validation.",
     )
 
 

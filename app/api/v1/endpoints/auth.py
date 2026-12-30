@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -356,7 +356,7 @@ async def github_callback(
             await db.create_session(
                 sid=session_user.sid,
                 user_id=effective_user_id,
-                expires_at=datetime.fromtimestamp(session_user.exp, tz=timezone.utc),
+                expires_at=datetime.fromtimestamp(session_user.exp, tz=UTC),
                 user_agent=user_agent,
                 ip_address=ip_addr,
             )

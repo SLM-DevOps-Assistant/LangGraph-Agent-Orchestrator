@@ -57,6 +57,11 @@ _AUTH_FAILURE_SIGNALS = (
     "repository not found",
 )
 _SHA_PATTERN = re.compile(r"SHA:\s*([0-9a-f]{40})", re.IGNORECASE)
+_EXPLICIT_WRITE_INTENT_RE = re.compile(
+    r"\b(?:commit|push|open\s+(?:a\s+)?(?:pr|mr|pull\s+request|merge\s+request)|"
+    r"create\s+(?:a\s+)?(?:pr|mr|pull\s+request|merge\s+request|branch)|apply\s+changes)\b",
+    re.IGNORECASE,
+)
 
 
 class DevOpsAgent(BaseAgent):
@@ -73,11 +78,13 @@ class DevOpsAgent(BaseAgent):
         *,
         token_store: TokenStoreProtocol | None = None,
         max_tool_calls: int = 14,
+        require_human_approval: bool = True,
     ) -> None:
         self._llm_client = llm_client
         self._mcp_client = mcp_client
         self._token_store = token_store
         self._max_tool_calls = max(max_tool_calls, 14)
+        self._require_human_approval = require_human_approval
         self._metadata = AgentMetadata(
             name="devops_agent",
             display_name="DevOps Agent",
@@ -181,6 +188,18 @@ class DevOpsAgent(BaseAgent):
             delta["artifacts"] = extracted_artifacts
         return delta
 
+    @staticmethod
+    def _has_explicit_write_intent(state: OrchestratorState) -> bool:
+        """Require explicit human approval in metadata or prompt before running write tools."""
+        metadata = state.get("metadata") or {}
+        if metadata.get("human_approved_writes") is True:
+            return True
+        for msg in reversed(state.get("messages") or []):
+            if getattr(msg, "type", None) != "human":
+                continue
+            return bool(_EXPLICIT_WRITE_INTENT_RE.search(str(getattr(msg, "content", "") or "")))
+        return False
+
     async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
         provider = detect_vcs_provider(state["messages"])
         return await resolve_provider_token(state, self._token_store, provider)
@@ -220,6 +239,7 @@ class DevOpsAgent(BaseAgent):
         existing_artifacts = list(state.get("artifacts") or [])
 
         has_write = any(tc["name"] in DEVOPS_WRITE_TOOLS for _, tc in executable)
+        explicit_write_approved = self._has_explicit_write_intent(state)
         if executable:
             if has_write:
                 outputs = []
@@ -233,6 +253,7 @@ class DevOpsAgent(BaseAgent):
                         user_has_oauth=user_has_oauth,
                         existing_artifacts=running_artifacts,
                         provider=provider,
+                        explicit_write_approved=explicit_write_approved,
                     )
                     outputs.append(res)
                     if res[2]:
@@ -248,6 +269,7 @@ class DevOpsAgent(BaseAgent):
                             user_has_oauth=user_has_oauth,
                             existing_artifacts=existing_artifacts,
                             provider=provider,
+                            explicit_write_approved=explicit_write_approved,
                         )
                         for _, tc in executable
                     )
@@ -281,6 +303,7 @@ class DevOpsAgent(BaseAgent):
         user_has_oauth: bool,
         existing_artifacts: list[dict[str, Any]],
         provider: str = "github",
+        explicit_write_approved: bool = True,
     ) -> tuple[str, bool, list[dict[str, Any]]]:
         provider_label = "GitLab" if provider == "gitlab" else "GitHub"
         if "raw_arguments" in tool_args and len(tool_args) == 1:
@@ -295,15 +318,6 @@ class DevOpsAgent(BaseAgent):
         is_write = tool_name in DEVOPS_WRITE_TOOLS
 
         if is_write:
-            if not user_has_oauth or not auth_token:
-                return (
-                    f"[AUTH_REQUIRED]: Committing DevOps/CI configs to {provider_label} requires "
-                    f"the user's own {provider_label} OAuth account. Ask the user to click "
-                    f"'Connect {provider_label}' first.",
-                    True,
-                    [],
-                )
-
             if tool_name in {PUSH_FILES, GITLAB_PUSH_FILES}:
                 files = tool_args.get("files")
                 if not isinstance(files, list) or not files:
@@ -327,6 +341,27 @@ class DevOpsAgent(BaseAgent):
                         False,
                         [],
                     )
+
+            if not user_has_oauth or not auth_token:
+                return (
+                    f"[AUTH_REQUIRED]: Committing DevOps/CI configs to {provider_label} requires "
+                    f"the user's own {provider_label} OAuth account. Ask the user to click "
+                    f"'Connect {provider_label}' first.",
+                    True,
+                    [],
+                )
+
+            if self._require_human_approval and not explicit_write_approved:
+                return (
+                    f"[APPROVAL_REQUIRED]: Autonomous write tool '{tool_name}' was blocked because "
+                    "the user did not explicitly request committing, pushing, or opening a PR. "
+                    "Present the validated files as `<document_artifact>` blocks and ask for confirmation.",
+                    False,
+                    [],
+                )
+
+            if tool_name in {CREATE_OR_UPDATE_FILE, GITLAB_CREATE_OR_UPDATE_FILE}:
+                target_path = str(tool_args.get("path") or tool_args.get("file_path") or "").strip()
                 if (
                     tool_name == CREATE_OR_UPDATE_FILE
                     and not tool_args.get("sha")

@@ -11,6 +11,8 @@ import httpx
 from app.config import Settings
 from app.core.errors import ToolPermissionError, UpstreamServiceError
 from app.core.logging import get_logger
+from app.security.prompt_guard import PromptGuard
+from app.security.secret_scanner import SecretScanner
 
 logger = get_logger("infrastructure.mcp_client")
 
@@ -93,6 +95,12 @@ class HTTPMCPClient:
         self._sandbox_timeout = settings.sandbox_mcp_timeout_seconds
         self._integrations_timeout = settings.integrations_mcp_timeout_seconds
         self._request_ids = itertools.count(1)
+        self._secret_scanner = SecretScanner(enabled=settings.security_secret_scanner_enabled)
+        self._prompt_guard = PromptGuard(
+            enabled=settings.security_prompt_guard_enabled,
+            block_direct_injection=settings.security_block_direct_injection,
+            max_tool_chars=settings.security_max_untrusted_tool_chars,
+        )
 
     async def execute_tool(
         self,
@@ -104,20 +112,22 @@ class HTTPMCPClient:
         auth_token: str | None = None,
         readonly: bool = True,
     ) -> str:
-        """Validate agent tool permission and dispatch to GitHub MCP or Sandbox MCP."""
+        """Validate agent tool permission, execute MCP call, and scrub/frame untrusted output."""
         if tool_name not in allowed_tools:
             raise ToolPermissionError(tool_name=tool_name, agent_name=agent_name)
 
         if tool_name in SANDBOX_TOOLS:
-            return await self._execute_sandbox_tool(tool_name, arguments, auth_token=auth_token)
+            raw = await self._execute_sandbox_tool(tool_name, arguments, auth_token=auth_token)
+            return self._sanitize_tool_result(tool_name, raw)
 
         if tool_name in INTEGRATIONS_TOOLS:
-            return await self._execute_integrations_tool(
+            raw = await self._execute_integrations_tool(
                 tool_name,
                 arguments,
                 auth_token=auth_token,
                 readonly=readonly,
             )
+            return self._sanitize_tool_result(tool_name, raw)
 
         payload = {
             "jsonrpc": "2.0",
@@ -135,7 +145,28 @@ class HTTPMCPClient:
 
         logger.info("GitHub MCP tools/call -> %s/ | tool=%s", self._github_base_url, tool_name)
         raw_text = await self._post_github_jsonrpc(payload, headers)
-        return self._parse_tool_call_response(raw_text)
+        parsed = self._parse_tool_call_response(raw_text)
+        return self._sanitize_tool_result(tool_name, parsed)
+
+    def _sanitize_tool_result(self, tool_name: str, raw_output: str) -> str:
+        """Redact exposed secrets and neutralize/frame indirect prompt injections."""
+        redacted = self._secret_scanner.redact(raw_output)
+        if redacted.has_secrets:
+            logger.warning(
+                "Redacted %d leaked secret(s) (%s) from tool output | tool=%s",
+                len(redacted.findings),
+                ", ".join(redacted.secret_types),
+                tool_name,
+            )
+
+        sanitized = self._prompt_guard.sanitize_tool_output(tool_name, redacted.text)
+        if sanitized.injection_detected:
+            logger.warning(
+                "Neutralized indirect prompt injection in tool output | tool=%s | rules=%s",
+                tool_name,
+                ",".join(sanitized.injection_rules),
+            )
+        return sanitized.text
 
     async def list_tools(self, *, auth_token: str | None = None) -> list[dict[str, Any]]:
         """Query `tools/list` on the running GitHub MCP Server container."""

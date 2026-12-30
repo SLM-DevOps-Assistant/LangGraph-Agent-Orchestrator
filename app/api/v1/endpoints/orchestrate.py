@@ -5,14 +5,20 @@ from __future__ import annotations
 import time
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, HTTPException, Request, status
 from langchain_core.messages import HumanMessage
 
 from app.agents.shared_tools import detect_vcs_provider
 from app.core.errors import AgentNotFoundError
 from app.core.logging import get_logger
 from app.core.session import resolve_user_id
-from app.schemas.orchestrator import DocumentArtifact, OrchestrateRequest, OrchestrateResponse
+from app.schemas.orchestrator import (
+    DocumentArtifact,
+    OrchestrateRequest,
+    OrchestrateResponse,
+    SecurityAdvisory,
+)
+from app.security import OutputGuard, PromptGuard, SecretScanner
 
 logger = get_logger("api.v1.orchestrate")
 router = APIRouter(prefix="/api/v1", tags=["Orchestrator Gateway"])
@@ -52,6 +58,33 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     user_id = await resolve_user_id(request, explicit_user_id=raw_user_id)
     if user_id:
         metadata["user_id"] = user_id
+
+    prompt_guard = PromptGuard(
+        enabled=settings.security_prompt_guard_enabled,
+        block_direct_injection=settings.security_block_direct_injection,
+        max_tool_chars=settings.security_max_untrusted_tool_chars,
+    )
+    prompt_scan = prompt_guard.inspect_user_prompt(body.prompt)
+    db = request.app.state.database
+    if prompt_scan.blocked:
+        logger.warning(
+            "Blocked direct prompt injection | user_id=%s | rules=%s",
+            user_id or "anonymous",
+            ",".join(prompt_scan.matched_rules),
+        )
+        if db.enabled:
+            await db.record_audit(
+                user_id=str(user_id or "anonymous"),
+                event_type="security_prompt_blocked",
+                thread_id=body.thread_id,
+                selected_agent=body.target_agent or "security_guard",
+                prompt_preview=f"[{','.join(prompt_scan.matched_rules)}] {body.prompt[:120]}",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=prompt_scan.reason or "Request blocked by security guardrails.",
+        )
 
     # In cloud mode (`auth_mode == "github"`), scope LangGraph checkpoint threads per verified user.
     scoped_thread_id = (
@@ -97,22 +130,42 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         auth_url = f"/api/v1/auth/{auth_provider}/login?{urlencode({'user_id': effective_user})}"
 
     raw_artifacts = final_state.get("artifacts") or []
+    selected_agent = final_state.get("selected_agent") or "fallback"
+    secret_scanner = SecretScanner(enabled=settings.security_secret_scanner_enabled)
+    routing_reason = secret_scanner.redact(final_state.get("routing_reason") or "").text
+    raw_final_text = final_state.get("final_response") or "No response generated."
+    tool_calls_made = int(final_state.get("tool_call_count", 0))
+
+    output_guard = OutputGuard(
+        enabled=settings.security_output_guard_enabled,
+        secret_scanner=secret_scanner,
+    )
+    output_scan = output_guard.validate_response(
+        raw_final_text,
+        artifacts=[item for item in raw_artifacts if isinstance(item, dict)],
+    )
+    final_text = output_scan.response
+    security_warnings = [SecurityAdvisory(**w.to_dict()) for w in output_scan.warnings]
+
     artifacts = [
         DocumentArtifact.model_validate(item)
         for item in raw_artifacts
         if isinstance(item, dict) and item.get("content")
     ]
-    selected_agent = final_state.get("selected_agent") or "fallback"
-    routing_reason = final_state.get("routing_reason") or ""
-    final_text = final_state.get("final_response") or "No response generated."
-    tool_calls_made = int(final_state.get("tool_call_count", 0))
 
-    db = request.app.state.database
+    if security_warnings:
+        logger.warning(
+            "Security warnings on output | user_id=%s | agent=%s | codes=%s",
+            user_id or "anonymous",
+            selected_agent,
+            ",".join(w.code for w in security_warnings),
+        )
+
     if db.enabled and user_id:
         await db.append_chat_turn(
             user_id=user_id,
             thread_id=body.thread_id,
-            prompt=body.prompt,
+            prompt=secret_scanner.redact(body.prompt).text,
             response=final_text,
             selected_agent=selected_agent,
             routing_reason=routing_reason,
@@ -126,11 +179,20 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
             event_type="chat",
             thread_id=body.thread_id,
             selected_agent=selected_agent,
-            prompt_preview=body.prompt[:200],
+            prompt_preview=secret_scanner.redact(body.prompt).text[:200],
             tool_calls_count=tool_calls_made,
             latency_ms=latency_ms,
             status_code=200,
         )
+        if security_warnings:
+            await db.record_audit(
+                user_id=user_id,
+                event_type="security_output_warning",
+                thread_id=body.thread_id,
+                selected_agent=selected_agent,
+                prompt_preview=", ".join(w.code for w in security_warnings)[:200],
+                status_code=200,
+            )
 
     return OrchestrateResponse(
         thread_id=body.thread_id,
@@ -142,4 +204,5 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         auth_provider=auth_provider,
         auth_url=auth_url,
         artifacts=artifacts,
+        security_warnings=security_warnings,
     )

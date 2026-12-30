@@ -70,6 +70,9 @@ services:
       - get_file_contents,get_repository_tree,get_commit,search_code,list_pull_requests,pull_request_read,actions_list,actions_get,get_job_logs,create_or_update_file,push_files,create_branch,create_pull_request
     init: true
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -90,6 +93,9 @@ services:
     image: slm-devops/sandbox-mcp:local
     init: true
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
     security_opt:
       - no-new-privileges:true
     cap_drop:

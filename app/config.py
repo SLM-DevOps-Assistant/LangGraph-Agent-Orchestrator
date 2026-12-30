@@ -147,8 +147,34 @@ class Settings(BaseSettings):
         description="Optional secret passphrase/Fernet key used to encrypt OAuth tokens at rest in Redis.",
     )
 
-    # Safety Guardrails
+    # Safety & LLM Security Guardrails
     max_tool_calls_per_run: int = Field(default=16, ge=1, le=30)
+    security_prompt_guard_enabled: bool = Field(
+        default=True,
+        description="Enable direct & indirect prompt-injection inspection and untrusted-data framing.",
+    )
+    security_block_direct_injection: bool = Field(
+        default=True,
+        description="Reject direct prompt injection / jailbreak attempts with HTTP 403.",
+    )
+    security_secret_scanner_enabled: bool = Field(
+        default=True,
+        description="Redact leaked API keys, tokens, PEM keys, and DB credentials across logs, tools, and outputs.",
+    )
+    security_output_guard_enabled: bool = Field(
+        default=True,
+        description="Validate generated outputs, artifacts, and commits for unsafe commands or secrets.",
+    )
+    security_max_untrusted_tool_chars: int = Field(
+        default=32000,
+        ge=2000,
+        le=128000,
+        description="Maximum character budget per untrusted external MCP tool output.",
+    )
+    devops_require_human_approval: bool = Field(
+        default=True,
+        description="Block autonomous DevOpsAgent write tool calls unless explicitly requested or approved by user.",
+    )
 
     @property
     def cors_origin_list(self) -> list[str]:

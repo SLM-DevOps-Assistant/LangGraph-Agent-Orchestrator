@@ -63,6 +63,7 @@ def create_agent_registry(
             mcp_client=mcp_client,
             token_store=token_store,
             max_tool_calls=settings.max_tool_calls_per_run,
+            require_human_approval=settings.devops_require_human_approval,
         )
     )
 
