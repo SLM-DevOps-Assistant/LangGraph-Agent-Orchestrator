@@ -26,6 +26,8 @@ env:
   PYTHON_VERSION: "3.12"
   IMAGE_NAME: agent-orchestrator
   ECR_REPOSITORY: slm-devops/orchestrator
+  HELM_REPO: SLM-DevOps-Assistant/SLM-DevOps-Helm
+  HELM_TAG_KEY: .orchestrator.tag
 
 jobs:
   test-and-analyze:
@@ -139,3 +141,52 @@ jobs:
           docker tag "${{ env.IMAGE_NAME }}:latest" "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:latest"
           docker push "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:${{ env.SHORT_SHA }}"
           docker push "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:latest"
+
+  update-gitops:
+    name: Update Helm Chart Image Tag (GitOps)
+    needs: build-scan-push
+    if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check if HELM_REPO_TOKEN is configured
+        if: ${{ secrets.HELM_REPO_TOKEN == '' }}
+        run: echo "HELM_REPO_TOKEN is not set — skipping automatic Helm values.yaml tag update."
+
+      - name: Checkout Helm repository
+        if: ${{ secrets.HELM_REPO_TOKEN != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELM_REPO }}
+          token: ${{ secrets.HELM_REPO_TOKEN }}
+          ref: main
+
+      - name: Bump image tag and push to Helm repo
+        if: ${{ secrets.HELM_REPO_TOKEN != '' }}
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          export SHORT_SHA
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            yq -i "${{ env.HELM_TAG_KEY }} = strenv(SHORT_SHA)" charts/slm-devops/values.yaml
+            if git diff --quiet charts/slm-devops/values.yaml; then
+              echo "Tag ${SHORT_SHA} is already set in values.yaml."
+              exit 0
+            fi
+            git add charts/slm-devops/values.yaml
+            git commit -m "chore(gitops): bump ${{ env.IMAGE_NAME }} image tag to ${SHORT_SHA} [skip ci]"
+            if git push origin main; then
+              exit 0
+            fi
+            echo "Push conflict on attempt ${attempt}, retrying after rebase..."
+            git reset --hard origin/main
+          done
+          echo "Failed to push tag update after 3 attempts."
+          exit 1
