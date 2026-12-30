@@ -76,10 +76,13 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
   build-scan-push:
-    name: Docker Build, Trivy Scan & Push
+    name: Docker Build, Trivy Scan & ECR Push
     needs: test-and-analyze
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Required for GitHub Actions -> AWS OIDC authentication
 
     steps:
       - name: Checkout repository
@@ -99,28 +102,39 @@ jobs:
           load: true
           push: false
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}
+            ${{ env.IMAGE_NAME }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Scan Docker image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: "${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
+          image-ref: "${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
           format: "table"
           exit-code: "1"
           ignore-unfixed: true
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - name: Configure AWS credentials (OIDC)
+        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Push verified image to Docker Hub
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag and push verified image to Amazon ECR
+        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
-          docker push "${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
-          docker push "${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest"
+          docker tag "${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}" "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
+          docker tag "${{ env.IMAGE_NAME }}:latest" "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:latest"
+          docker push "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
+          docker push "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:latest"
