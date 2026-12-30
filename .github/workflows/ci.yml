@@ -25,6 +25,7 @@ permissions:
 env:
   PYTHON_VERSION: "3.12"
   IMAGE_NAME: agent-orchestrator
+  ECR_REPOSITORY: slm-devops/orchestrator
 
 jobs:
   test-and-analyze:
@@ -118,7 +119,7 @@ jobs:
           severity: "CRITICAL,HIGH"
 
       - name: Configure AWS credentials (OIDC)
-        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
@@ -126,15 +127,15 @@ jobs:
 
       - name: Log in to Amazon ECR
         id: login-ecr
-        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Tag and push verified image to Amazon ECR
-        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
+        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
-          docker tag "${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}" "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
-          docker tag "${{ env.IMAGE_NAME }}:latest" "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:latest"
-          docker push "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
-          docker push "${ECR_REGISTRY}/${{ env.IMAGE_NAME }}:latest"
+          docker tag "${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}" "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:${{ env.SHORT_SHA }}"
+          docker tag "${{ env.IMAGE_NAME }}:latest" "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:latest"
+          docker push "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:${{ env.SHORT_SHA }}"
+          docker push "${ECR_REGISTRY}/${{ env.ECR_REPOSITORY }}:latest"
