@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -604,8 +605,8 @@ class PostgresDatabase:
 
 @asynccontextmanager
 async def create_database(settings: Settings) -> AsyncIterator[DatabaseProtocol]:
-    """Yield initialized PostgreSQL repository when `DATABASE_URL` is configured, else NullDatabase."""
-    dsn = settings.database_url.strip()
+    """Yield initialized PostgreSQL repository when configured, retrying briefly while DB boots."""
+    dsn = settings.resolved_database_url
     if not dsn:
         logger.info("DATABASE_URL unset; relational persistence disabled")
         yield NullDatabase()
@@ -613,7 +614,16 @@ async def create_database(settings: Settings) -> AsyncIterator[DatabaseProtocol]
 
     logger.info("Initializing PostgreSQL repository")
     db = PostgresDatabase(dsn, echo=settings.database_echo)
-    await db.init_schema()
+    for attempt in range(1, 16):
+        try:
+            await db.init_schema()
+            break
+        except Exception as exc:
+            if attempt == 15:
+                await db.close()
+                raise
+            logger.warning("Waiting for PostgreSQL (%d/15): %s", attempt, exc)
+            await asyncio.sleep(1.0)
     logger.info("PostgreSQL schema ready")
     try:
         yield db

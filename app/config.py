@@ -71,9 +71,13 @@ class Settings(BaseSettings):
     database_url: str = Field(
         default="",
         description=(
-            "Optional async SQLAlchemy DSN (e.g. postgresql+asyncpg://user:pass@postgres:5432/slm_devops). "
-            "When empty, user threads stay client-side without requiring PostgreSQL."
+            "Explicit async SQLAlchemy DSN (e.g. postgresql+asyncpg://user:pass@postgres:5432/slm_devops). "
+            "When empty in `auth_mode=github`, falls back to `default_database_url` if set."
         ),
+    )
+    default_database_url: str = Field(
+        default="",
+        description="Fallback Compose PostgreSQL DSN activated automatically when AUTH_MODE=github.",
     )
     database_echo: bool = Field(default=False)
 
@@ -174,6 +178,15 @@ class Settings(BaseSettings):
             or self.token_encryption_key.strip()
             or self.github_oauth_client_secret.strip()
         )
+
+    @property
+    def resolved_database_url(self) -> str:
+        """Return explicit `database_url`, or `default_database_url` when `auth_mode == 'github'`."""
+        if self.database_url.strip():
+            return self.database_url.strip()
+        if self.auth_mode == "github":
+            return self.default_database_url.strip()
+        return ""
 
 
 @lru_cache

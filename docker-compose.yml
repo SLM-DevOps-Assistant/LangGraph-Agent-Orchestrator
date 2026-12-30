@@ -1,3 +1,10 @@
+# Unified stack for local open dev (`AUTH_MODE=none`) or GitHub + PostgreSQL (`AUTH_MODE=github`, `COMPOSE_PROFILES=github`).
+# Expects sibling repos under the parent folder: Chat-UI-Assistant, Sandbox-MCP-Server, SLM-Mock.
+# Usage:
+#   Default local mode:              docker compose up -d
+#   GitHub OAuth + Postgres mode:    AUTH_MODE=github COMPOSE_PROFILES=github docker compose up -d
+#   (or set AUTH_MODE=github and COMPOSE_PROFILES=github in .env, then run `docker compose up -d`)
+
 name: slm-devops-assistant
 
 services:
@@ -17,6 +24,34 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - slm-net
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["github"]
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-slm_devops}
+      POSTGRES_USER: ${POSTGRES_USER:-slm_devops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-slm_local_dev_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-slm_devops} -d ${POSTGRES_DB:-slm_devops}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
       start_period: 5s
     deploy:
       resources:
@@ -132,6 +167,7 @@ services:
       CHECKPOINTER_BACKEND: redis
       REDIS_URL: redis://redis:6379
       DATABASE_URL: ${DATABASE_URL:-}
+      DEFAULT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-slm_devops}:${POSTGRES_PASSWORD:-slm_local_dev_password}@postgres:5432/${POSTGRES_DB:-slm_devops}
       LLM_BASE_URL: http://slm-inference:8080/v1
       MCP_SERVER_URL: http://github-mcp-server:8082
       SANDBOX_MCP_URL: http://sandbox-mcp-server:8083
@@ -199,8 +235,8 @@ services:
 
 volumes:
   redis_data:
+  postgres_data:
 
 networks:
   slm-net:
     driver: bridge
-

@@ -51,6 +51,21 @@ def _mock_github_oauth(client: TestClient, *, gh_id: int, login: str) -> None:
     assert cb_resp.status_code == 302
 
 
+def test_resolved_database_url_switches_by_auth_mode() -> None:
+    open_settings = Settings(auth_mode="none", default_database_url="postgresql+asyncpg://u:p@postgres:5432/db")
+    assert open_settings.resolved_database_url == ""
+
+    gh_settings = Settings(auth_mode="github", default_database_url="postgresql+asyncpg://u:p@postgres:5432/db")
+    assert gh_settings.resolved_database_url == "postgresql+asyncpg://u:p@postgres:5432/db"
+
+    explicit_settings = Settings(
+        auth_mode="none",
+        database_url="postgresql+asyncpg://custom:5432/db",
+        default_database_url="postgresql+asyncpg://u:p@postgres:5432/db",
+    )
+    assert explicit_settings.resolved_database_url == "postgresql+asyncpg://custom:5432/db"
+
+
 @pytest.mark.asyncio
 async def test_postgres_repository_persists_cross_device_threads_and_audit_logs(tmp_path) -> None:
     db_file = tmp_path / "test.db"
