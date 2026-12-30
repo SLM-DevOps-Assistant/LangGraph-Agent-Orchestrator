@@ -38,6 +38,23 @@ class Settings(BaseSettings):
         description="Comma-separated list of allowed frontend origins.",
     )
 
+    # User Authentication Mode ("none" for local dev, "github" for cloud multi-user login)
+    auth_mode: Literal["none", "github"] = Field(
+        default="none",
+        description=(
+            "Authentication gate mode. Use 'none' for open local development, or 'github' in "
+            "cloud deployments to require GitHub OAuth sign-in with signed HttpOnly cookies."
+        ),
+    )
+    session_secret: str = Field(
+        default="",
+        description="HMAC secret for signing HttpOnly session cookies (falls back to TOKEN_ENCRYPTION_KEY).",
+    )
+    session_cookie_name: str = Field(
+        default="slm_session",
+        description="Name of the HttpOnly session cookie issued after GitHub sign-in.",
+    )
+
     # LLM / SLM Backend (OpenAI-compatible)
     llm_base_url: str = Field(default="http://localhost:8080/v1")
     llm_api_key: str = Field(default="mock-key")
@@ -137,6 +154,15 @@ class Settings(BaseSettings):
         """Return True when both GitLab OAuth Client ID and Secret are set."""
         return bool(
             self.gitlab_oauth_client_id.strip() and self.gitlab_oauth_client_secret.strip()
+        )
+
+    @property
+    def resolved_session_secret(self) -> str:
+        """Return explicit session_secret or fall back to configured OAuth/encryption secrets."""
+        return (
+            self.session_secret.strip()
+            or self.token_encryption_key.strip()
+            or self.github_oauth_client_secret.strip()
         )
 
 

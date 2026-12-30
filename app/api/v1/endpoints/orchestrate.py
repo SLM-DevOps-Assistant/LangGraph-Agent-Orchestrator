@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage
 from app.agents.shared_tools import detect_vcs_provider
 from app.core.errors import AgentNotFoundError
 from app.core.logging import get_logger
+from app.core.session import resolve_user_id
 from app.schemas.orchestrator import DocumentArtifact, OrchestrateRequest, OrchestrateResponse
 
 logger = get_logger("api.v1.orchestrate")
@@ -36,6 +37,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
       2. Invoke the compiled LangGraph orchestrator with `thread_id` checkpointing.
       3. Return the selected agent, routing reason, final response, tool metrics, and OAuth hint.
     """
+    settings = request.app.state.settings
     registry = request.app.state.registry
     graph = request.app.state.graph
 
@@ -45,9 +47,15 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     # Carry non-secret user_id in state metadata so agents resolve OAuth tokens dynamically
     # from TokenStore without ever persisting raw tokens inside LangGraph checkpoints.
     metadata = dict(body.metadata)
-    user_id = body.user_id or metadata.get("user_id")
+    raw_user_id = body.user_id or (str(metadata["user_id"]) if metadata.get("user_id") else None)
+    user_id = resolve_user_id(request, explicit_user_id=raw_user_id)
     if user_id:
-        metadata["user_id"] = str(user_id)
+        metadata["user_id"] = user_id
+
+    # In cloud mode (`auth_mode == "github"`), scope LangGraph checkpoint threads per verified user.
+    scoped_thread_id = (
+        f"{user_id}:{body.thread_id}" if settings.auth_mode == "github" and user_id else body.thread_id
+    )
 
     logger.info(
         "POST /api/v1/orchestrate | thread_id=%s | user_id=%s | target_agent=%s",
@@ -56,7 +64,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         body.target_agent or "auto",
     )
 
-    config = {"configurable": {"thread_id": body.thread_id}}
+    config = {"configurable": {"thread_id": scoped_thread_id}}
     initial_state = {
         "messages": [HumanMessage(content=body.prompt)],
         "target_agent": body.target_agent,

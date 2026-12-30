@@ -14,6 +14,7 @@ from app.api.router import api_router
 from app.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import get_logger, setup_logging
+from app.core.session import SessionManager
 from app.graph.builder import build_orchestrator_graph
 from app.infrastructure.checkpointer import create_checkpointer
 from app.infrastructure.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
@@ -41,11 +42,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if app_settings.auth_mode == "github" and not app_settings.resolved_session_secret:
+            raise RuntimeError(
+                "AUTH_MODE=github requires SESSION_SECRET, TOKEN_ENCRYPTION_KEY, or GITHUB_OAUTH_CLIENT_SECRET."
+            )
+
         logger.info(
-            "Starting %s v%s | env=%s | checkpointer=%s | llm=%s | github_mcp=%s | sandbox_mcp=%s | oauth=%s",
+            "Starting %s v%s | env=%s | auth_mode=%s | checkpointer=%s | llm=%s | github_mcp=%s | sandbox_mcp=%s | oauth=%s",
             app_settings.app_name,
             app_settings.app_version,
             app_settings.environment,
+            app_settings.auth_mode,
             app_settings.checkpointer_backend,
             app_settings.llm_base_url,
             app_settings.mcp_server_url,
@@ -78,6 +85,12 @@ def create_app(
             app.state.token_store = resolved_token_store
             app.state.mcp_client = resolved_mcp
             app.state.graph = compiled_graph
+            app.state.session_manager = SessionManager(
+                secret=app_settings.resolved_session_secret,
+                ttl_seconds=app_settings.github_oauth_token_ttl_seconds,
+                cookie_name=app_settings.session_cookie_name,
+                secure=app_settings.frontend_url.lower().startswith("https://"),
+            )
 
             logger.info("Agent Orchestrator ready | agents=%s", resolved_registry.list_names())
             yield

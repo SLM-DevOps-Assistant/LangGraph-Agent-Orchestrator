@@ -5,14 +5,16 @@ from __future__ import annotations
 from urllib.parse import urlencode, urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from app.core.logging import get_logger
+from app.core.session import get_session_user, resolve_user_id
 from app.infrastructure.token_store import GitHubTokenRecord
 
 logger = get_logger("api.v1.auth")
+session_router = APIRouter(prefix="/api/v1/auth", tags=["Session Auth"])
 router = APIRouter(prefix="/api/v1/auth/github", tags=["GitHub OAuth"])
 gitlab_router = APIRouter(prefix="/api/v1/auth/gitlab", tags=["GitLab OAuth"])
 
@@ -43,6 +45,61 @@ class DisconnectResponse(BaseModel):
     user_id: str
 
 
+class SessionUserResponse(BaseModel):
+    """Public profile of the currently authenticated user."""
+
+    user_id: str
+    login: str
+    avatar_url: str | None = None
+
+
+class SessionStatusResponse(BaseModel):
+    """Current authentication mode and verified session state."""
+
+    auth_mode: str
+    authenticated: bool
+    oauth_configured: bool
+    user: SessionUserResponse | None = None
+    login_url: str = "/api/v1/auth/github/login"
+
+
+@session_router.get("/session", response_model=SessionStatusResponse, summary="Inspect active session and auth mode")
+async def auth_session(request: Request) -> SessionStatusResponse:
+    """Return whether cloud GitHub login is enforced and the verified cookie user if signed in."""
+    settings = request.app.state.settings
+    session_user = get_session_user(request)
+    return SessionStatusResponse(
+        auth_mode=settings.auth_mode,
+        authenticated=session_user is not None,
+        oauth_configured=settings.github_oauth_configured,
+        user=(
+            SessionUserResponse(
+                user_id=session_user.user_id,
+                login=session_user.login,
+                avatar_url=session_user.avatar_url,
+            )
+            if session_user is not None
+            else None
+        ),
+    )
+
+
+@session_router.post("/logout", summary="Sign out of the cloud session and revoke stored user tokens")
+async def auth_logout(request: Request, response: Response) -> dict[str, bool]:
+    """Clear the HttpOnly session cookie and delete stored OAuth tokens for the active user."""
+    session_user = get_session_user(request)
+    if session_user is not None:
+        token_store = request.app.state.token_store
+        await token_store.delete_token(session_user.user_id)
+        await token_store.delete_token(gitlab_token_key(session_user.user_id))
+        logger.info("Signed out user_id=%s (login=%s)", session_user.user_id, session_user.login)
+
+    session_manager = getattr(request.app.state, "session_manager", None)
+    if session_manager is not None:
+        session_manager.clear_cookie(response)
+    return {"logged_out": True}
+
+
 def _safe_redirect_target(redirect_to: str | None, default_frontend_url: str) -> str:
     """Allow redirecting only back to the configured frontend origin to prevent open redirects."""
     fallback = default_frontend_url.rstrip("/")
@@ -61,14 +118,19 @@ def _safe_redirect_target(redirect_to: str | None, default_frontend_url: str) ->
 @router.get("/status", response_model=GitHubAuthStatusResponse, summary="Check GitHub OAuth status")
 async def github_auth_status(
     request: Request,
-    user_id: str = Query(..., min_length=1, max_length=128),
+    user_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> GitHubAuthStatusResponse:
-    """Return whether `user_id` has an active GitHub OAuth token stored."""
+    """Return whether the effective user has an active GitHub OAuth token stored."""
     settings = request.app.state.settings
     token_store = request.app.state.token_store
-    record = await token_store.get_token(user_id)
+    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    record = await token_store.get_token(effective_user)
 
-    login_url = f"/api/v1/auth/github/login?{urlencode({'user_id': user_id})}"
+    login_url = (
+        "/api/v1/auth/github/login"
+        if settings.auth_mode == "github"
+        else f"/api/v1/auth/github/login?{urlencode({'user_id': effective_user})}"
+    )
     return GitHubAuthStatusResponse(
         oauth_configured=settings.github_oauth_configured,
         connected=record is not None,
@@ -81,7 +143,7 @@ async def github_auth_status(
 @router.get("/login", summary="Initiate GitHub OAuth 2.0 login flow")
 async def github_login(
     request: Request,
-    user_id: str = Query(..., min_length=1, max_length=128),
+    user_id: str | None = Query(default=None, min_length=1, max_length=128),
     redirect_to: str | None = Query(default=None),
 ) -> RedirectResponse:
     """Generate a one-time CSRF state and redirect the user's browser to GitHub OAuth."""
@@ -95,9 +157,14 @@ async def github_login(
             ),
         )
 
+    if settings.auth_mode == "github":
+        effective_user = (user_id or "pending-github-login").strip()
+    else:
+        effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+
     token_store = request.app.state.token_store
     safe_redirect = _safe_redirect_target(redirect_to, settings.frontend_url)
-    state = await token_store.create_oauth_state(user_id=user_id, redirect_to=safe_redirect)
+    state = await token_store.create_oauth_state(user_id=effective_user, redirect_to=safe_redirect)
 
     params = urlencode(
         {
@@ -107,7 +174,7 @@ async def github_login(
             "state": state,
         }
     )
-    logger.info("Redirecting user_id=%s to GitHub OAuth", user_id)
+    logger.info("Redirecting user_id=%s to GitHub OAuth", effective_user)
     return RedirectResponse(url=f"{GITHUB_AUTHORIZE_URL}?{params}", status_code=status.HTTP_302_FOUND)
 
 
@@ -165,9 +232,10 @@ async def github_callback(
                 status_code=status.HTTP_302_FOUND,
             )
 
-        # Fetch authenticated GitHub profile for display in the frontend
+        # Fetch authenticated GitHub profile for display in the frontend and canonical cloud identity
         login = "github-user"
         avatar_url: str | None = None
+        github_id: int | str | None = None
         user_resp = await client.get(
             GITHUB_USER_API_URL,
             headers={
@@ -179,9 +247,20 @@ async def github_callback(
             profile = user_resp.json()
             login = str(profile.get("login") or login)
             avatar_url = profile.get("avatar_url")
+            github_id = profile.get("id")
+        elif settings.auth_mode == "github":
+            logger.error("Failed to fetch GitHub user profile during login (status=%s)", user_resp.status_code)
+            return RedirectResponse(
+                url=f"{state_record.redirect_to}/?{urlencode({'github_auth': 'error', 'reason': 'profile_fetch_failed'})}",
+                status_code=status.HTTP_302_FOUND,
+            )
+
+    effective_user_id = state_record.user_id
+    if settings.auth_mode == "github":
+        effective_user_id = f"github:{github_id}" if github_id is not None else f"github:{login}"
 
     await token_store.save_token(
-        state_record.user_id,
+        effective_user_id,
         GitHubTokenRecord(
             access_token=access_token,
             login=login,
@@ -189,23 +268,38 @@ async def github_callback(
             scopes=str(token_data.get("scope") or settings.github_oauth_scopes),
         ),
     )
-    logger.info("GitHub OAuth connected for user_id=%s (login=%s)", state_record.user_id, login)
+    logger.info("GitHub OAuth connected for user_id=%s (login=%s)", effective_user_id, login)
 
     base_redirect = state_record.redirect_to.rstrip("/")
     query = urlencode({"github_auth": "connected", "github_user": login})
-    return RedirectResponse(url=f"{base_redirect}/?{query}", status_code=status.HTTP_302_FOUND)
+    redirect_resp = RedirectResponse(url=f"{base_redirect}/?{query}", status_code=status.HTTP_302_FOUND)
+    if settings.auth_mode == "github":
+        session_manager = request.app.state.session_manager
+        session_user = session_manager.issue_user(
+            user_id=effective_user_id,
+            login=login,
+            avatar_url=avatar_url,
+        )
+        session_manager.set_cookie(redirect_resp, session_user)
+    return redirect_resp
 
 
 @router.post("/disconnect", response_model=DisconnectResponse, summary="Disconnect GitHub OAuth token")
 async def github_disconnect(
     request: Request,
-    user_id: str = Query(..., min_length=1, max_length=128),
+    response: Response,
+    user_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> DisconnectResponse:
-    """Delete the user's stored GitHub OAuth token."""
+    """Delete the effective user's stored GitHub OAuth token (and clear cloud session if enforced)."""
+    settings = request.app.state.settings
     token_store = request.app.state.token_store
-    await token_store.delete_token(user_id)
-    logger.info("Disconnected GitHub OAuth token for user_id=%s", user_id)
-    return DisconnectResponse(disconnected=True, user_id=user_id)
+    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    await token_store.delete_token(effective_user)
+    if settings.auth_mode == "github":
+        await token_store.delete_token(gitlab_token_key(effective_user))
+        request.app.state.session_manager.clear_cookie(response)
+    logger.info("Disconnected GitHub OAuth token for user_id=%s", effective_user)
+    return DisconnectResponse(disconnected=True, user_id=effective_user)
 
 
 # ── GitLab OAuth 2.0 Endpoints ───────────────────────────────────────────────
@@ -218,14 +312,19 @@ async def github_disconnect(
 )
 async def gitlab_auth_status(
     request: Request,
-    user_id: str = Query(..., min_length=1, max_length=128),
+    user_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> GitHubAuthStatusResponse:
-    """Return whether `user_id` has an active GitLab OAuth token stored."""
+    """Return whether the effective user has an active GitLab OAuth token stored."""
     settings = request.app.state.settings
     token_store = request.app.state.token_store
-    record = await token_store.get_token(gitlab_token_key(user_id))
+    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    record = await token_store.get_token(gitlab_token_key(effective_user))
 
-    login_url = f"/api/v1/auth/gitlab/login?{urlencode({'user_id': user_id})}"
+    login_url = (
+        "/api/v1/auth/gitlab/login"
+        if settings.auth_mode == "github"
+        else f"/api/v1/auth/gitlab/login?{urlencode({'user_id': effective_user})}"
+    )
     return GitHubAuthStatusResponse(
         oauth_configured=settings.gitlab_oauth_configured,
         connected=record is not None,
@@ -238,7 +337,7 @@ async def gitlab_auth_status(
 @gitlab_router.get("/login", summary="Initiate GitLab OAuth 2.0 login flow")
 async def gitlab_login(
     request: Request,
-    user_id: str = Query(..., min_length=1, max_length=128),
+    user_id: str | None = Query(default=None, min_length=1, max_length=128),
     redirect_to: str | None = Query(default=None),
 ) -> RedirectResponse:
     """Generate a one-time CSRF state and redirect the user's browser to GitLab OAuth."""
@@ -252,9 +351,10 @@ async def gitlab_login(
             ),
         )
 
+    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     token_store = request.app.state.token_store
     safe_redirect = _safe_redirect_target(redirect_to, settings.frontend_url)
-    state = await token_store.create_oauth_state(user_id=user_id, redirect_to=safe_redirect)
+    state = await token_store.create_oauth_state(user_id=effective_user, redirect_to=safe_redirect)
 
     gitlab_base = settings.gitlab_base_url.rstrip("/")
     params = urlencode(
@@ -266,7 +366,7 @@ async def gitlab_login(
             "state": state,
         }
     )
-    logger.info("Redirecting user_id=%s to GitLab OAuth", user_id)
+    logger.info("Redirecting user_id=%s to GitLab OAuth", effective_user)
     return RedirectResponse(url=f"{gitlab_base}/oauth/authorize?{params}", status_code=status.HTTP_302_FOUND)
 
 
@@ -359,10 +459,11 @@ async def gitlab_callback(
 )
 async def gitlab_disconnect(
     request: Request,
-    user_id: str = Query(..., min_length=1, max_length=128),
+    user_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> DisconnectResponse:
-    """Delete the user's stored GitLab OAuth token."""
+    """Delete the effective user's stored GitLab OAuth token."""
     token_store = request.app.state.token_store
-    await token_store.delete_token(gitlab_token_key(user_id))
-    logger.info("Disconnected GitLab OAuth token for user_id=%s", user_id)
-    return DisconnectResponse(disconnected=True, user_id=user_id)
+    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    await token_store.delete_token(gitlab_token_key(effective_user))
+    logger.info("Disconnected GitLab OAuth token for user_id=%s", effective_user)
+    return DisconnectResponse(disconnected=True, user_id=effective_user)

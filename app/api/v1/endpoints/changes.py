@@ -23,6 +23,7 @@ from app.agents.test_debugger.tools import (
 )
 from app.api.v1.endpoints.auth import gitlab_token_key
 from app.core.logging import get_logger
+from app.core.session import resolve_user_id
 
 logger = get_logger("api.v1.changes")
 router = APIRouter(prefix="/api/v1/changes", tags=["Code & Test Commits"])
@@ -38,7 +39,7 @@ class CommitFileItem(BaseModel):
 class CommitChangesRequest(BaseModel):
     """Payload submitted when committing one or more verified code/test files in one PR."""
 
-    user_id: str = Field(..., min_length=1, max_length=128)
+    user_id: str | None = Field(default=None, min_length=1, max_length=128)
     provider: Literal["github", "gitlab"] = Field(default="github")
     owner: str = Field(..., min_length=1, max_length=200)
     repo: str = Field(..., min_length=1, max_length=100)
@@ -114,7 +115,12 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
     mcp_client = request.app.state.mcp_client
     allowed = set(TEST_DEBUG_ALLOWED_TOOLS)
 
-    token_key = gitlab_token_key(body.user_id) if body.provider == "gitlab" else body.user_id
+    effective_user_id = resolve_user_id(
+        request, explicit_user_id=body.user_id, require_when_open=True
+    )
+    token_key = (
+        gitlab_token_key(effective_user_id) if body.provider == "gitlab" else effective_user_id
+    )
     record = await token_store.get_token(token_key)
     if record is None:
         provider_label = "GitLab" if body.provider == "gitlab" else "GitHub"
