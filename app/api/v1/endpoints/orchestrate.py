@@ -49,7 +49,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     # from TokenStore without ever persisting raw tokens inside LangGraph checkpoints.
     metadata = dict(body.metadata)
     raw_user_id = body.user_id or (str(metadata["user_id"]) if metadata.get("user_id") else None)
-    user_id = resolve_user_id(request, explicit_user_id=raw_user_id)
+    user_id = await resolve_user_id(request, explicit_user_id=raw_user_id)
     if user_id:
         metadata["user_id"] = user_id
 

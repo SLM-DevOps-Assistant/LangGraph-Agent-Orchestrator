@@ -6,19 +6,22 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
 from sqlalchemy import (
     Boolean,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Integer,
     String,
     Text,
     delete,
     desc,
+    func,
     select,
+    update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -52,6 +55,23 @@ class UserRecord(Base):
     avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     last_login_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class UserSessionRecord(Base):
+    """Server-side session registry supporting instant logout, replay blocking, and multi-device revocation."""
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_agent: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ThreadRecord(Base):
@@ -122,6 +142,21 @@ class DatabaseProtocol(Protocol):
     @property
     def enabled(self) -> bool: ...
     async def upsert_user(self, *, user_id: str, login: str, avatar_url: str | None) -> None: ...
+    async def create_session(
+        self,
+        *,
+        sid: str,
+        user_id: str,
+        expires_at: datetime,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> None: ...
+    async def is_session_active(self, sid: str) -> bool: ...
+    async def revoke_session(self, sid: str) -> int: ...
+    async def revoke_all_sessions(self, user_id: str) -> int: ...
+    async def list_active_sessions(
+        self, user_id: str, *, current_sid: str | None = None
+    ) -> list[dict[str, Any]]: ...
     async def append_chat_turn(
         self,
         *,
@@ -164,6 +199,23 @@ class NullDatabase:
 
     async def upsert_user(self, *, user_id: str, login: str, avatar_url: str | None) -> None:
         return None
+
+    async def create_session(self, **kwargs: Any) -> None:
+        return None
+
+    async def is_session_active(self, sid: str) -> bool:
+        return True
+
+    async def revoke_session(self, sid: str) -> int:
+        return 0
+
+    async def revoke_all_sessions(self, user_id: str) -> int:
+        return 0
+
+    async def list_active_sessions(
+        self, user_id: str, *, current_sid: str | None = None
+    ) -> list[dict[str, Any]]:
+        return []
 
     async def append_chat_turn(self, **kwargs: Any) -> None:
         return None
@@ -257,6 +309,118 @@ class PostgresDatabase:
                 existing.avatar_url = avatar_url
                 existing.last_login_at = now
             await session.commit()
+
+    async def create_session(
+        self,
+        *,
+        sid: str,
+        user_id: str,
+        expires_at: datetime,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> None:
+        now = _utcnow()
+        async with self._session_factory() as session:
+            session.add(
+                UserSessionRecord(
+                    id=sid,
+                    user_id=user_id,
+                    user_agent=user_agent[:256] if user_agent else None,
+                    ip_address=ip_address[:64] if ip_address else None,
+                    created_at=now,
+                    last_seen_at=now,
+                    expires_at=expires_at,
+                    revoked_at=None,
+                )
+            )
+            await session.commit()
+
+    async def is_session_active(self, sid: str) -> bool:
+        if not sid:
+            return False
+        now = _utcnow()
+        async with self._session_factory() as session:
+            record = await session.get(UserSessionRecord, sid)
+            if record is None or record.revoked_at is not None:
+                return False
+            exp = record.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= now:
+                return False
+            last_seen = record.last_seen_at
+            if last_seen.tzinfo is None:
+                last_seen = last_seen.replace(tzinfo=timezone.utc)
+            if now - last_seen > timedelta(seconds=60):
+                record.last_seen_at = now
+                await session.commit()
+            return True
+
+    async def revoke_session(self, sid: str) -> int:
+        """Revoke one session by `sid` and return remaining active session count for its user."""
+        if not sid:
+            return 0
+        now = _utcnow()
+        async with self._session_factory() as session:
+            record = await session.get(UserSessionRecord, sid)
+            if record is None:
+                return 0
+            user_id = record.user_id
+            if record.revoked_at is None:
+                record.revoked_at = now
+                await session.commit()
+            count_res = await session.execute(
+                select(func.count(UserSessionRecord.id)).where(
+                    UserSessionRecord.user_id == user_id,
+                    UserSessionRecord.revoked_at.is_(None),
+                    UserSessionRecord.expires_at > now,
+                )
+            )
+            return int(count_res.scalar() or 0)
+
+    async def revoke_all_sessions(self, user_id: str) -> int:
+        """Revoke all active sessions for `user_id` and return number of revoked rows."""
+        now = _utcnow()
+        async with self._session_factory() as session:
+            res = await session.execute(
+                update(UserSessionRecord)
+                .where(
+                    UserSessionRecord.user_id == user_id,
+                    UserSessionRecord.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+            await session.commit()
+            return int(res.rowcount or 0)
+
+    async def list_active_sessions(
+        self, user_id: str, *, current_sid: str | None = None
+    ) -> list[dict[str, Any]]:
+        now = _utcnow()
+        async with self._session_factory() as session:
+            result = await session.execute(
+                select(UserSessionRecord)
+                .where(
+                    UserSessionRecord.user_id == user_id,
+                    UserSessionRecord.revoked_at.is_(None),
+                    UserSessionRecord.expires_at > now,
+                )
+                .order_by(desc(UserSessionRecord.last_seen_at))
+            )
+            rows = []
+            for s in result.scalars().all():
+                rows.append(
+                    {
+                        "session_id": f"{s.id[:8]}…",
+                        "is_current": bool(current_sid and s.id == current_sid),
+                        "user_agent": s.user_agent,
+                        "ip_address": s.ip_address,
+                        "created_at": s.created_at.isoformat(),
+                        "last_seen_at": s.last_seen_at.isoformat(),
+                        "expires_at": s.expires_at.isoformat(),
+                    }
+                )
+            return rows
 
     async def append_chat_turn(
         self,

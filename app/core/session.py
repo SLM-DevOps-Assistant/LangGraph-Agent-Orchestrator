@@ -1,4 +1,4 @@
-"""Signed HttpOnly session cookies and per-request user identity verification."""
+"""Signed HttpOnly session cookies backed by server-side session revocation in PostgreSQL."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from dataclasses import asdict, dataclass
 
@@ -20,10 +21,11 @@ class SessionUser:
     login: str
     avatar_url: str | None
     exp: int
+    sid: str = ""
 
 
 class SessionManager:
-    """Stateless HMAC-SHA256 signer/verifier for HttpOnly user session cookies."""
+    """HMAC-SHA256 signer/verifier for HttpOnly session cookies paired with DB session IDs."""
 
     def __init__(
         self,
@@ -38,13 +40,21 @@ class SessionManager:
         self.cookie_name = cookie_name
         self.secure = secure
 
-    def issue_user(self, *, user_id: str, login: str, avatar_url: str | None = None) -> SessionUser:
-        """Build a SessionUser record with an expiration timestamp."""
+    def issue_user(
+        self,
+        *,
+        user_id: str,
+        login: str,
+        avatar_url: str | None = None,
+        sid: str | None = None,
+    ) -> SessionUser:
+        """Build a SessionUser record with a unique session ID and expiration timestamp."""
         return SessionUser(
             user_id=user_id,
             login=login,
             avatar_url=avatar_url,
             exp=int(time.time()) + self._ttl_seconds,
+            sid=sid or secrets.token_urlsafe(24),
         )
 
     def sign(self, user: SessionUser) -> str:
@@ -80,11 +90,13 @@ class SessionManager:
             if not user_id or not login:
                 return None
             avatar = raw.get("avatar_url")
+            sid = str(raw.get("sid") or "").strip()
             return SessionUser(
                 user_id=user_id,
                 login=login,
                 avatar_url=str(avatar) if avatar else None,
                 exp=exp,
+                sid=sid,
             )
         except Exception:
             return None
@@ -112,15 +124,36 @@ class SessionManager:
         )
 
 
-def get_session_user(request: Request) -> SessionUser | None:
-    """Extract and verify the signed SessionUser from request cookies, if present and valid."""
+def extract_client_metadata(request: Request) -> tuple[str | None, str | None]:
+    """Extract client IP (respecting X-Forwarded-For behind CloudFront/ALB) and User-Agent."""
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    ip_addr = forwarded.split(",")[0].strip() if forwarded else None
+    if not ip_addr and request.client is not None:
+        ip_addr = request.client.host
+    user_agent = request.headers.get("user-agent", "").strip() or None
+    return (ip_addr[:64] if ip_addr else None, user_agent[:256] if user_agent else None)
+
+
+async def get_session_user(request: Request) -> SessionUser | None:
+    """
+    Verify cookie signature/expiry and, when PostgreSQL is enabled, verify the session ID
+    has not been revoked in `user_sessions`.
+    """
     manager: SessionManager | None = getattr(request.app.state, "session_manager", None)
     if manager is None:
         return None
-    return manager.verify(request.cookies.get(manager.cookie_name))
+    user = manager.verify(request.cookies.get(manager.cookie_name))
+    if user is None:
+        return None
+
+    db = getattr(request.app.state, "database", None)
+    if db is not None and db.enabled:
+        if not user.sid or not await db.is_session_active(user.sid):
+            return None
+    return user
 
 
-def resolve_user_id(
+async def resolve_user_id(
     request: Request,
     *,
     explicit_user_id: str | None = None,
@@ -128,11 +161,11 @@ def resolve_user_id(
 ) -> str | None:
     """
     Resolve the effective `user_id` according to `settings.auth_mode`:
-      - `github` (cloud mode): strictly require a verified session cookie and ignore `explicit_user_id`.
-      - `none` (local mode): prefer valid session cookie if present, otherwise use `explicit_user_id`.
+      - `github` (cloud mode): strictly require an active verified session and ignore `explicit_user_id`.
+      - `none` (local mode): prefer active verified session if present, otherwise use `explicit_user_id`.
     """
     settings = request.app.state.settings
-    session_user = get_session_user(request)
+    session_user = await get_session_user(request)
 
     if settings.auth_mode == "github":
         if session_user is None:
@@ -152,4 +185,3 @@ def resolve_user_id(
             detail="Missing `user_id`.",
         )
     return cleaned or None
-

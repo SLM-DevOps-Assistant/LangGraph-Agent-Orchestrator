@@ -128,3 +128,69 @@ async def test_postgres_repository_persists_cross_device_threads_and_audit_logs(
     finally:
         await db.close()
 
+
+@pytest.mark.asyncio
+async def test_stateful_session_revocation_prevents_cookie_replay_and_supports_multi_device(tmp_path) -> None:
+    db = PostgresDatabase(f"sqlite+aiosqlite:///{tmp_path / 'sessions.db'}")
+    await db.init_schema()
+    store = InMemoryTokenStore(encryption_key="super-secret-cloud-signing-key")
+    app = create_app(
+        settings=_cloud_db_settings(),
+        llm_client=FakeLLMClient([]),
+        mcp_client=FakeMCPClient(),
+        token_store=store,
+        database=db,
+    )
+
+    try:
+        with (
+            TestClient(app, base_url="https://testserver") as pc_client,
+            TestClient(app, base_url="https://testserver") as phone_client,
+        ):
+            _mock_github_oauth(pc_client, gh_id=555, login="yahya")
+            _mock_github_oauth(phone_client, gh_id=555, login="yahya")
+
+            # Save the raw signed cookie values to simulate replay after logout
+            pc_cookie = pc_client.cookies.get("slm_session")
+            phone_cookie = phone_client.cookies.get("slm_session")
+            assert pc_cookie and phone_cookie and pc_cookie != phone_cookie
+
+            # Both devices are listed in /api/v1/auth/sessions
+            sessions_resp = pc_client.get("/api/v1/auth/sessions")
+            assert sessions_resp.status_code == 200
+            assert len(sessions_resp.json()["sessions"]) == 2
+            assert sum(1 for s in sessions_resp.json()["sessions"] if s["is_current"]) == 1
+
+            # Signing out Phone revokes ONLY Phone; stolen Phone cookie replay is immediately 401
+            assert phone_client.post("/api/v1/auth/logout").status_code == 200
+            assert (
+                phone_client.get(
+                    "/api/v1/threads", cookies={"slm_session": phone_cookie}
+                ).status_code
+                == 401
+            )
+
+            # PC remains signed in AND OAuth token stays valid until last session logs out
+            assert pc_client.get("/api/v1/threads").status_code == 200
+            assert pc_client.get("/api/v1/auth/github/status").json()["connected"] is True
+
+            # "Sign out all devices" revokes remaining PC session & OAuth token immediately
+            logout_all = pc_client.post("/api/v1/auth/logout-all")
+            assert logout_all.status_code == 200
+            assert logout_all.json()["revoked_sessions"] == 1
+            assert (
+                pc_client.get(
+                    "/api/v1/threads", cookies={"slm_session": pc_cookie}
+                ).status_code
+                == 401
+            )
+            assert await store.get_token("github:555") is None
+
+            # Audit log recorded logout and logout_all
+            events = await db.list_audit_logs("github:555", limit=20)
+            event_types = [e["event_type"] for e in events]
+            assert "logout" in event_types
+            assert "logout_all" in event_types
+    finally:
+        await db.close()
+

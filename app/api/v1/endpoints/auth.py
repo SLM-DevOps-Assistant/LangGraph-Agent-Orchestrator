@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -10,7 +11,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from app.core.logging import get_logger
-from app.core.session import get_session_user, resolve_user_id
+from app.core.session import extract_client_metadata, get_session_user, resolve_user_id
 from app.infrastructure.token_store import GitHubTokenRecord
 
 logger = get_logger("api.v1.auth")
@@ -64,10 +65,18 @@ class SessionStatusResponse(BaseModel):
 
 
 @session_router.get("/session", response_model=SessionStatusResponse, summary="Inspect active session and auth mode")
-async def auth_session(request: Request) -> SessionStatusResponse:
-    """Return whether cloud GitHub login is enforced and the verified cookie user if signed in."""
+async def auth_session(request: Request, response: Response) -> SessionStatusResponse:
+    """Return whether cloud GitHub login is enforced and the verified cookie user if active."""
     settings = request.app.state.settings
-    session_user = get_session_user(request)
+    session_manager = getattr(request.app.state, "session_manager", None)
+    session_user = await get_session_user(request)
+    if (
+        session_user is None
+        and session_manager is not None
+        and session_manager.cookie_name in request.cookies
+    ):
+        session_manager.clear_cookie(response)
+
     return SessionStatusResponse(
         auth_mode=settings.auth_mode,
         authenticated=session_user is not None,
@@ -84,26 +93,80 @@ async def auth_session(request: Request) -> SessionStatusResponse:
     )
 
 
-@session_router.post("/logout", summary="Sign out of the cloud session and revoke stored user tokens")
+@session_router.get("/sessions", summary="List active cloud sessions for the signed-in user")
+async def auth_sessions(request: Request) -> dict[str, object]:
+    """Return active non-revoked sessions across devices for the verified user."""
+    effective_user = await resolve_user_id(request, require_when_open=True)
+    session_user = await get_session_user(request)
+    db = request.app.state.database
+    sessions = (
+        await db.list_active_sessions(
+            effective_user, current_sid=session_user.sid if session_user else None
+        )
+        if db.enabled
+        else []
+    )
+    return {"enabled": db.enabled, "sessions": sessions}
+
+
+@session_router.post("/logout", summary="Sign out this session and revoke stored tokens if last device")
 async def auth_logout(request: Request, response: Response) -> dict[str, bool]:
-    """Clear the HttpOnly session cookie and delete stored OAuth tokens for the active user."""
-    session_user = get_session_user(request)
+    """Revoke the current server-side session, clear its cookie, and drop tokens if no devices remain."""
+    session_user = await get_session_user(request)
+    db = request.app.state.database
     if session_user is not None:
-        token_store = request.app.state.token_store
-        await token_store.delete_token(session_user.user_id)
-        await token_store.delete_token(gitlab_token_key(session_user.user_id))
-        await request.app.state.database.record_audit(
+        remaining_sessions = 0
+        if db.enabled and session_user.sid:
+            remaining_sessions = await db.revoke_session(session_user.sid)
+
+        if remaining_sessions == 0:
+            token_store = request.app.state.token_store
+            await token_store.delete_token(session_user.user_id)
+            await token_store.delete_token(gitlab_token_key(session_user.user_id))
+
+        await db.record_audit(
             user_id=session_user.user_id,
             event_type="logout",
             status_code=200,
-            detail=f"Signed out @{session_user.login}",
+            detail=f"Signed out @{session_user.login} (remaining_sessions={remaining_sessions})",
         )
-        logger.info("Signed out user_id=%s (login=%s)", session_user.user_id, session_user.login)
+        logger.info(
+            "Signed out user_id=%s (login=%s, remaining=%d)",
+            session_user.user_id,
+            session_user.login,
+            remaining_sessions,
+        )
 
     session_manager = getattr(request.app.state, "session_manager", None)
     if session_manager is not None:
         session_manager.clear_cookie(response)
     return {"logged_out": True}
+
+
+@session_router.post("/logout-all", summary="Revoke all sessions across all devices and clear OAuth tokens")
+async def auth_logout_all(request: Request, response: Response) -> dict[str, object]:
+    """Revoke every active session for the authenticated user and delete OAuth tokens."""
+    effective_user = await resolve_user_id(request, require_when_open=False)
+    revoked_count = 0
+    if effective_user:
+        db = request.app.state.database
+        if db.enabled:
+            revoked_count = await db.revoke_all_sessions(effective_user)
+        token_store = request.app.state.token_store
+        await token_store.delete_token(effective_user)
+        await token_store.delete_token(gitlab_token_key(effective_user))
+        await db.record_audit(
+            user_id=effective_user,
+            event_type="logout_all",
+            status_code=200,
+            detail=f"Revoked {revoked_count} active session(s)",
+        )
+        logger.info("Revoked all sessions for user_id=%s (count=%d)", effective_user, revoked_count)
+
+    session_manager = getattr(request.app.state, "session_manager", None)
+    if session_manager is not None:
+        session_manager.clear_cookie(response)
+    return {"logged_out_all": True, "revoked_sessions": revoked_count}
 
 
 def _safe_redirect_target(redirect_to: str | None, default_frontend_url: str) -> str:
@@ -129,7 +192,7 @@ async def github_auth_status(
     """Return whether the effective user has an active GitHub OAuth token stored."""
     settings = request.app.state.settings
     token_store = request.app.state.token_store
-    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     record = await token_store.get_token(effective_user)
 
     login_url = (
@@ -166,7 +229,7 @@ async def github_login(
     if settings.auth_mode == "github":
         effective_user = (user_id or "pending-github-login").strip()
     else:
-        effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+        effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
 
     token_store = request.app.state.token_store
     safe_redirect = _safe_redirect_target(redirect_to, settings.frontend_url)
@@ -281,18 +344,27 @@ async def github_callback(
     redirect_resp = RedirectResponse(url=f"{base_redirect}/?{query}", status_code=status.HTTP_302_FOUND)
     if settings.auth_mode == "github":
         db = request.app.state.database
-        await db.upsert_user(user_id=effective_user_id, login=login, avatar_url=avatar_url)
-        await db.record_audit(
-            user_id=effective_user_id,
-            event_type="login",
-            status_code=302,
-            detail=f"GitHub login @{login}",
-        )
         session_manager = request.app.state.session_manager
         session_user = session_manager.issue_user(
             user_id=effective_user_id,
             login=login,
             avatar_url=avatar_url,
+        )
+        ip_addr, user_agent = extract_client_metadata(request)
+        await db.upsert_user(user_id=effective_user_id, login=login, avatar_url=avatar_url)
+        if db.enabled:
+            await db.create_session(
+                sid=session_user.sid,
+                user_id=effective_user_id,
+                expires_at=datetime.fromtimestamp(session_user.exp, tz=timezone.utc),
+                user_agent=user_agent,
+                ip_address=ip_addr,
+            )
+        await db.record_audit(
+            user_id=effective_user_id,
+            event_type="login",
+            status_code=302,
+            detail=f"GitHub login @{login} ip={ip_addr or 'unknown'}",
         )
         session_manager.set_cookie(redirect_resp, session_user)
     return redirect_resp
@@ -304,13 +376,22 @@ async def github_disconnect(
     response: Response,
     user_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> DisconnectResponse:
-    """Delete the effective user's stored GitHub OAuth token (and clear cloud session if enforced)."""
+    """Delete the effective user's stored GitHub OAuth token (and revoke cloud sessions if enforced)."""
     settings = request.app.state.settings
     token_store = request.app.state.token_store
-    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     await token_store.delete_token(effective_user)
     if settings.auth_mode == "github":
+        db = request.app.state.database
+        if db.enabled:
+            await db.revoke_all_sessions(effective_user)
         await token_store.delete_token(gitlab_token_key(effective_user))
+        await db.record_audit(
+            user_id=effective_user,
+            event_type="logout_all",
+            status_code=200,
+            detail="Disconnected GitHub and revoked active sessions",
+        )
         request.app.state.session_manager.clear_cookie(response)
     logger.info("Disconnected GitHub OAuth token for user_id=%s", effective_user)
     return DisconnectResponse(disconnected=True, user_id=effective_user)
@@ -331,7 +412,7 @@ async def gitlab_auth_status(
     """Return whether the effective user has an active GitLab OAuth token stored."""
     settings = request.app.state.settings
     token_store = request.app.state.token_store
-    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     record = await token_store.get_token(gitlab_token_key(effective_user))
 
     login_url = (
@@ -365,7 +446,7 @@ async def gitlab_login(
             ),
         )
 
-    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     token_store = request.app.state.token_store
     safe_redirect = _safe_redirect_target(redirect_to, settings.frontend_url)
     state = await token_store.create_oauth_state(user_id=effective_user, redirect_to=safe_redirect)
@@ -477,7 +558,7 @@ async def gitlab_disconnect(
 ) -> DisconnectResponse:
     """Delete the effective user's stored GitLab OAuth token."""
     token_store = request.app.state.token_store
-    effective_user = resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
+    effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     await token_store.delete_token(gitlab_token_key(effective_user))
     logger.info("Disconnected GitLab OAuth token for user_id=%s", effective_user)
     return DisconnectResponse(disconnected=True, user_id=effective_user)

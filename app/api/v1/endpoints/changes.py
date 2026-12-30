@@ -115,7 +115,7 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
     mcp_client = request.app.state.mcp_client
     allowed = set(TEST_DEBUG_ALLOWED_TOOLS)
 
-    effective_user_id = resolve_user_id(
+    effective_user_id = await resolve_user_id(
         request, explicit_user_id=body.user_id, require_when_open=True
     )
     token_key = (
