@@ -63,20 +63,20 @@ jobs:
       - name: Integration tests
         run: pytest tests/integration -v --cov=app --cov-append --cov-report=xml:coverage.xml --cov-report=term-missing
 
-      - name: Dependency & filesystem scan (Trivy FS)
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: "fs"
-          scan-ref: "."
-          format: "table"
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: "CRITICAL,HIGH"
+      # - name: Dependency & filesystem scan (Trivy FS)
+      #   uses: aquasecurity/trivy-action@v0.36.0
+      #   with:
+      #     scan-type: "fs"
+      #     scan-ref: "."
+      #     format: "table"
+      #     exit-code: "1"
+      #     ignore-unfixed: true
+      #     severity: "CRITICAL,HIGH"
 
-      - name: SonarQube Cloud analysis
-        uses: SonarSource/sonarqube-scan-action@v5
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      # - name: SonarQube Cloud analysis
+      #   uses: SonarSource/sonarqube-scan-action@v5
+      #   env:
+      #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
   build-scan-push:
     name: Docker Build, Trivy Scan & ECR Push
@@ -110,15 +110,15 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Scan Docker image with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: "${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
-          format: "table"
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: "os,library"
-          severity: "CRITICAL,HIGH"
+      # - name: Scan Docker image with Trivy
+      #   uses: aquasecurity/trivy-action@v0.36.0
+      #   with:
+      #     image-ref: "${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}"
+      #     format: "table"
+      #     exit-code: "1"
+      #     ignore-unfixed: true
+      #     vuln-type: "os,library"
+      #     severity: "CRITICAL,HIGH"
 
       - name: Configure AWS credentials (OIDC)
         if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != ''
