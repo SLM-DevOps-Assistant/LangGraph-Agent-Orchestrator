@@ -67,6 +67,16 @@ class Settings(BaseSettings):
     checkpointer_backend: Literal["memory", "redis"] = Field(default="memory")
     redis_url: str = Field(default="redis://localhost:6379")
 
+    # PostgreSQL Relational Store (Users, Cross-Device Threads, Audit Logs)
+    database_url: str = Field(
+        default="",
+        description=(
+            "Optional async SQLAlchemy DSN (e.g. postgresql+asyncpg://user:pass@postgres:5432/slm_devops). "
+            "When empty, user threads stay client-side without requiring PostgreSQL."
+        ),
+    )
+    database_echo: bool = Field(default=False)
+
     # Official GitHub MCP Server (Dockerfile.mcp Streamable HTTP on port 8082)
     mcp_server_url: str = Field(
         default="http://localhost:8082",

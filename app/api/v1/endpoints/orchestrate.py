@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request, status
@@ -81,7 +82,9 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         "metadata": metadata,
     }
 
+    started = time.perf_counter()
     final_state = await graph.ainvoke(initial_state, config=config)
+    latency_ms = int((time.perf_counter() - started) * 1000)
 
     auth_required = bool(final_state.get("auth_required", False))
     auth_provider: str | None = None
@@ -99,13 +102,42 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
         for item in raw_artifacts
         if isinstance(item, dict) and item.get("content")
     ]
+    selected_agent = final_state.get("selected_agent") or "fallback"
+    routing_reason = final_state.get("routing_reason") or ""
+    final_text = final_state.get("final_response") or "No response generated."
+    tool_calls_made = int(final_state.get("tool_call_count", 0))
+
+    db = request.app.state.database
+    if db.enabled and user_id:
+        await db.append_chat_turn(
+            user_id=user_id,
+            thread_id=body.thread_id,
+            prompt=body.prompt,
+            response=final_text,
+            selected_agent=selected_agent,
+            routing_reason=routing_reason,
+            tool_calls_made=tool_calls_made,
+            auth_required=auth_required,
+            auth_provider=auth_provider,
+            artifacts=[art.model_dump() for art in artifacts],
+        )
+        await db.record_audit(
+            user_id=user_id,
+            event_type="chat",
+            thread_id=body.thread_id,
+            selected_agent=selected_agent,
+            prompt_preview=body.prompt[:200],
+            tool_calls_count=tool_calls_made,
+            latency_ms=latency_ms,
+            status_code=200,
+        )
 
     return OrchestrateResponse(
         thread_id=body.thread_id,
-        selected_agent=final_state.get("selected_agent") or "fallback",
-        routing_reason=final_state.get("routing_reason") or "",
-        response=final_state.get("final_response") or "No response generated.",
-        tool_calls_made=final_state.get("tool_call_count", 0),
+        selected_agent=selected_agent,
+        routing_reason=routing_reason,
+        response=final_text,
+        tool_calls_made=tool_calls_made,
         auth_required=auth_required,
         auth_provider=auth_provider,
         auth_url=auth_url,

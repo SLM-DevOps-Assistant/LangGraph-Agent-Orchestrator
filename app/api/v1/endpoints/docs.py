@@ -189,6 +189,14 @@ async def commit_document(body: CommitDocRequest, request: Request) -> CommitDoc
             except Exception as exc:
                 logger.warning("GitLab MR creation skipped/failed: %s", exc)
 
+        await request.app.state.database.record_audit(
+            user_id=effective_user_id,
+            event_type="doc_commit",
+            selected_agent="documentation_agent",
+            status_code=200,
+            detail=f"gitlab:{body.owner}/{body.repo}:{body.path}@{target_branch}",
+        )
+
         return CommitDocResponse(
             committed=True,
             owner=body.owner,
@@ -303,6 +311,14 @@ async def commit_document(body: CommitDocRequest, request: Request) -> CommitDoc
         body.path,
         target_branch,
         bool(pr_url),
+    )
+
+    await request.app.state.database.record_audit(
+        user_id=effective_user_id,
+        event_type="doc_commit",
+        selected_agent="documentation_agent",
+        status_code=200,
+        detail=f"github:{body.owner}/{body.repo}:{body.path}@{target_branch}",
     )
 
     return CommitDocResponse(

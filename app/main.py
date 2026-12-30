@@ -17,6 +17,7 @@ from app.core.logging import get_logger, setup_logging
 from app.core.session import SessionManager
 from app.graph.builder import build_orchestrator_graph
 from app.infrastructure.checkpointer import create_checkpointer
+from app.infrastructure.database import DatabaseProtocol, create_database
 from app.infrastructure.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
 from app.infrastructure.mcp_client import HTTPMCPClient, MCPClientProtocol
 from app.infrastructure.token_store import TokenStoreProtocol, create_token_store
@@ -31,6 +32,7 @@ def create_app(
     mcp_client: MCPClientProtocol | None = None,
     registry: AgentRegistry | None = None,
     token_store: TokenStoreProtocol | None = None,
+    database: DatabaseProtocol | None = None,
 ) -> FastAPI:
     """
     Create and configure the Agent Orchestrator FastAPI application.
@@ -66,8 +68,10 @@ def create_app(
         async with (
             create_checkpointer(app_settings) as checkpointer,
             create_token_store(app_settings) as managed_token_store,
+            create_database(app_settings) as managed_database,
         ):
             resolved_token_store = token_store or managed_token_store
+            resolved_database = database or managed_database
             resolved_registry = registry or create_agent_registry(
                 settings=app_settings,
                 llm_client=resolved_llm,
@@ -83,6 +87,7 @@ def create_app(
             app.state.settings = app_settings
             app.state.registry = resolved_registry
             app.state.token_store = resolved_token_store
+            app.state.database = resolved_database
             app.state.mcp_client = resolved_mcp
             app.state.graph = compiled_graph
             app.state.session_manager = SessionManager(

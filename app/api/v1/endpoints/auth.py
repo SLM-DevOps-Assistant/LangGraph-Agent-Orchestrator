@@ -92,6 +92,12 @@ async def auth_logout(request: Request, response: Response) -> dict[str, bool]:
         token_store = request.app.state.token_store
         await token_store.delete_token(session_user.user_id)
         await token_store.delete_token(gitlab_token_key(session_user.user_id))
+        await request.app.state.database.record_audit(
+            user_id=session_user.user_id,
+            event_type="logout",
+            status_code=200,
+            detail=f"Signed out @{session_user.login}",
+        )
         logger.info("Signed out user_id=%s (login=%s)", session_user.user_id, session_user.login)
 
     session_manager = getattr(request.app.state, "session_manager", None)
@@ -274,6 +280,14 @@ async def github_callback(
     query = urlencode({"github_auth": "connected", "github_user": login})
     redirect_resp = RedirectResponse(url=f"{base_redirect}/?{query}", status_code=status.HTTP_302_FOUND)
     if settings.auth_mode == "github":
+        db = request.app.state.database
+        await db.upsert_user(user_id=effective_user_id, login=login, avatar_url=avatar_url)
+        await db.record_audit(
+            user_id=effective_user_id,
+            event_type="login",
+            status_code=302,
+            detail=f"GitHub login @{login}",
+        )
         session_manager = request.app.state.session_manager
         session_user = session_manager.issue_user(
             user_id=effective_user_id,

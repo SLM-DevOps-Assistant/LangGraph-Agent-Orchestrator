@@ -190,6 +190,14 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
             except Exception as exc:
                 logger.warning("GitLab MR creation skipped/failed: %s", exc)
 
+        await request.app.state.database.record_audit(
+            user_id=effective_user_id,
+            event_type="code_commit",
+            selected_agent="test_debug_agent",
+            status_code=200,
+            detail=f"gitlab:{body.owner}/{body.repo}:{len(committed_paths)} file(s)@{target_branch}",
+        )
+
         file_summary = f"`{committed_paths[0]}`" if len(committed_paths) == 1 else f"{len(committed_paths)} files"
         return CommitChangesResponse(
             committed=True,
@@ -293,6 +301,14 @@ async def commit_changes(body: CommitChangesRequest, request: Request) -> Commit
         body.repo,
         target_branch,
         bool(pr_url),
+    )
+
+    await request.app.state.database.record_audit(
+        user_id=effective_user_id,
+        event_type="code_commit",
+        selected_agent="test_debug_agent",
+        status_code=200,
+        detail=f"github:{body.owner}/{body.repo}:{len(committed_paths)} file(s)@{target_branch}",
     )
 
     file_summary = (

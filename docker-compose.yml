@@ -1,0 +1,206 @@
+name: slm-devops-assistant
+
+services:
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - slm-net
+
+  github-mcp-server:
+    image: ghcr.io/github/github-mcp-server:latest
+    command:
+      - http
+      - --port
+      - "8082"
+      - --tools
+      - get_file_contents,get_repository_tree,get_commit,search_code,list_pull_requests,pull_request_read,actions_list,actions_get,get_job_logs,create_or_update_file,push_files,create_branch,create_pull_request
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "${GITHUB_MCP_PORT:-8082}:8082"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - slm-net
+
+  sandbox-mcp-server:
+    build:
+      context: ../Sandbox-MCP-Server
+      dockerfile: Dockerfile
+    image: slm-devops/sandbox-mcp:local
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${SANDBOX_MCP_PORT:-8083}:8083"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - slm-net
+
+  slm-inference:
+    build:
+      context: ../SLM-Mock
+      dockerfile: Dockerfile
+    image: slm-devops/slm-inference:local
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: ../SLM-Mock/.env
+        required: false
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${SLM_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    networks:
+      - slm-net
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: slm-devops/orchestrator:local
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      AUTH_MODE: ${AUTH_MODE:-none}
+      CHECKPOINTER_BACKEND: redis
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: ${DATABASE_URL:-}
+      LLM_BASE_URL: http://slm-inference:8080/v1
+      MCP_SERVER_URL: http://github-mcp-server:8082
+      SANDBOX_MCP_URL: http://sandbox-mcp-server:8083
+      SANDBOX_MCP_TIMEOUT_SECONDS: "210.0"
+      MAX_TOOL_CALLS_PER_RUN: "16"
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-http://localhost:8000/api/v1/auth/github/callback}
+    ports:
+      - "${ORCHESTRATOR_PORT:-8000}:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      slm-inference:
+        condition: service_healthy
+      sandbox-mcp-server:
+        condition: service_healthy
+      github-mcp-server:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    networks:
+      - slm-net
+
+  chat-ui:
+    build:
+      context: ../Chat-UI-Assistant
+      dockerfile: Dockerfile
+    image: slm-devops/chat-ui:local
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      ORCHESTRATOR_URL: http://orchestrator:8000
+    ports:
+      - "${CHAT_UI_PORT:-3000}:3000"
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - slm-net
+
+volumes:
+  redis_data:
+
+networks:
+  slm-net:
+    driver: bridge
+
