@@ -167,6 +167,8 @@ services:
     env_file:
       - path: .env
         required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       HOST: "0.0.0.0"
       PORT: "8000"
@@ -176,7 +178,12 @@ services:
       REDIS_URL: redis://redis:6379
       DATABASE_URL: ${DATABASE_URL:-}
       DEFAULT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-slm_devops}:${POSTGRES_PASSWORD:-slm_local_dev_password}@postgres:5432/${POSTGRES_DB:-slm_devops}
-      LLM_BASE_URL: http://slm-inference:8080/v1
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://slm-inference:8080/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-dev-slm}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-4096}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-120.0}
       MCP_SERVER_URL: http://github-mcp-server:8082
       SANDBOX_MCP_URL: http://sandbox-mcp-server:8083
       SANDBOX_MCP_TIMEOUT_SECONDS: "210.0"
@@ -212,6 +219,12 @@ services:
     image: slm-devops/orchestrator:local
     profiles: ["github"]
     command: ["python", "-m", "app.workers.scanner_worker"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; cmds=[p.read_text() for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.exists()]; raise SystemExit(0 if any('scanner_worker' in c for c in cmds) else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     init: true
     restart: unless-stopped
     security_opt:
@@ -221,6 +234,8 @@ services:
     env_file:
       - path: .env
         required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       AUTH_MODE: ${AUTH_MODE:-github}
@@ -228,7 +243,12 @@ services:
       REDIS_URL: redis://redis:6379
       DATABASE_URL: ${DATABASE_URL:-}
       DEFAULT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-slm_devops}:${POSTGRES_PASSWORD:-slm_local_dev_password}@postgres:5432/${POSTGRES_DB:-slm_devops}
-      LLM_BASE_URL: http://slm-inference:8080/v1
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://slm-inference:8080/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-dev-slm}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-4096}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-120.0}
       SANDBOX_MCP_URL: http://sandbox-mcp-server:8083
       SANDBOX_MCP_TIMEOUT_SECONDS: "210.0"
       SCANNER_MIN_INTERVAL_MINUTES: "360"

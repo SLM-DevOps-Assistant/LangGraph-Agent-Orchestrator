@@ -118,6 +118,10 @@ class HTTPMCPClient:
         if tool_name not in allowed_tools:
             raise ToolPermissionError(tool_name=tool_name, agent_name=agent_name)
 
+        # Compact SLMs frequently emit explicit JSON nulls for optional schema fields
+        # (e.g. `tree_sha: null`); strip them so MCP servers do not fail type validation.
+        arguments = {k: v for k, v in arguments.items() if v is not None}
+
         emitter = get_stream_emitter()
         if emitter is not None:
             emitter.emit_status(
@@ -201,6 +205,71 @@ class HTTPMCPClient:
     ) -> str:
         """Dispatch static analysis or test execution to the isolated Sandbox MCP container."""
         result = await self.execute_sandbox_json(tool_name, arguments, auth_token=auth_token)
+        if tool_name == "run_trivy_scan" and isinstance(result.get("findings"), list):
+            compact_findings = [
+                {
+                    k: v
+                    for k, v in {
+                        "severity": item.get("severity"),
+                        "category": item.get("category"),
+                        "rule_id": item.get("rule_id"),
+                        "target": item.get("target"),
+                        "start_line": item.get("start_line"),
+                        "package": item.get("package"),
+                        "fixed_version": item.get("fixed_version"),
+                        "title": str(item.get("title") or "")[:140],
+                        "resolution": str(item.get("resolution") or "")[:160],
+                    }.items()
+                    if v not in (None, "")
+                }
+                for item in result["findings"][:15]
+                if isinstance(item, dict)
+            ]
+            result = {
+                "repo_url": result.get("repo_url"),
+                "branch": result.get("branch"),
+                "commit_sha": result.get("commit_sha"),
+                "counts": result.get("counts"),
+                "findings_total": len(result["findings"]),
+                "findings": compact_findings,
+            }
+        elif tool_name == "validate_devops_configs":
+            compacted: dict[str, Any] = {
+                "repo_url": result.get("repo_url"),
+                "branch": result.get("branch"),
+                "status": result.get("status"),
+                "valid": result.get("valid"),
+                "errors_count": result.get("errors_count"),
+                "warnings_count": result.get("warnings_count"),
+            }
+            for section_key in ("hadolint", "actionlint", "semgrep_iac", "yaml_checks"):
+                section = result.get(section_key)
+                if not isinstance(section, dict):
+                    continue
+                raw_items = section.get("findings") or section.get("issues") or []
+                compacted[section_key] = {
+                    "status": section.get("status"),
+                    "errors_count": section.get("errors_count"),
+                    "warnings_count": section.get("warnings_count"),
+                    "findings": [
+                        {
+                            k: v
+                            for k, v in {
+                                "file": item.get("file") or item.get("path"),
+                                "line": item.get("line"),
+                                "code": item.get("code"),
+                                "rule_id": item.get("rule_id"),
+                                "level": item.get("level"),
+                                "severity": item.get("severity"),
+                                "message": str(item.get("message") or "")[:180],
+                            }.items()
+                            if v not in (None, "")
+                        }
+                        for item in raw_items[:6]
+                        if isinstance(item, dict)
+                    ],
+                }
+            result = compacted
         return json.dumps(result, indent=2)
 
     async def execute_sandbox_json(

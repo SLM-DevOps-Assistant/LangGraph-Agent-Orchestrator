@@ -66,6 +66,11 @@ _TEST_DEBUG_KEYWORDS = (
     "propose a fix",
     "patch",
 )
+_PR_ACTION_RE = re.compile(
+    r"\b(?:open|create|make|submit|raise)\s+(?:a\s+|the\s+|an\s+)?(?:pr|pull\s+request|mr|merge\s+request)\b"
+    r"|\b(?:commit|push)\b.*\b(?:github|gitlab|branch|pr|pull\s+request|readme)\b",
+    re.IGNORECASE,
+)
 _DEVOPS_KEYWORDS = (
     "dockerfile",
     "docker-compose",
@@ -170,6 +175,13 @@ def create_supervisor_router_node(
             )
             plan, reason = _heuristic_route(effective_routing_prompt, registry)
 
+        plan, reason = _normalize_plan_for_review_intent(
+            plan, reason, effective_routing_prompt, registry
+        )
+        plan, reason = _normalize_plan_for_pr_followup(
+            plan, reason, state, effective_routing_prompt, registry
+        )
+
         if emitter is not None and plan:
             names = [registry.get(a).metadata.display_name for a in plan if registry.has(a)]
             emitter.emit_status(
@@ -263,9 +275,91 @@ def _parse_routing_decision(
     return _heuristic_route(user_prompt, registry)
 
 
+def _normalize_plan_for_review_intent(
+    plan: list[str],
+    reason: str,
+    user_prompt: str,
+    registry: AgentRegistry,
+) -> tuple[list[str], str]:
+    """
+    Prevent compact SLMs from routing generic code/repo review prompts to `devops_agent`
+    merely because a repository name contains words like 'infrastructure' or 'mlops'.
+    """
+    if plan != ["devops_agent"] or not registry.has("code_analyst"):
+        return plan, reason
+
+    lower = user_prompt.lower()
+    # Strip repo URLs so URL slugs like 'mlops_infrastructure' do not trigger DevOps routing.
+    prompt_without_urls = _GITHUB_URL_PATTERN.sub("", lower)
+    has_explicit_devops = any(k in prompt_without_urls for k in _DEVOPS_KEYWORDS)
+    has_review_intent = any(k in prompt_without_urls for k in _CODE_REVIEW_KEYWORDS)
+    if has_review_intent and not has_explicit_devops:
+        return (
+            ["code_analyst"],
+            "Normalized generic repository code review to Code Analyst.",
+        )
+    return plan, reason
+
+
+def _normalize_plan_for_pr_followup(
+    plan: list[str],
+    reason: str,
+    state: OrchestratorState,
+    user_prompt: str,
+    registry: AgentRegistry,
+) -> tuple[list[str], str]:
+    """
+    Prevent PR/commit/push follow-ups from being misrouted to read-only `code_analyst`
+    or wrong specialists when prior turns establish docs/test/devops context.
+    """
+    if not _PR_ACTION_RE.search(user_prompt):
+        return plan, reason
+
+    prompt_no_urls = _GITHUB_URL_PATTERN.sub("", user_prompt).lower()
+    if any(k in prompt_no_urls for k in _DOCS_KEYWORDS) and registry.has("documentation_agent"):
+        return ["documentation_agent"], "Documentation & PR workflow routed to Documentation Agent."
+    if any(k in prompt_no_urls for k in _TEST_DEBUG_KEYWORDS) and registry.has("test_debug_agent"):
+        return ["test_debug_agent"], "Test fix & PR workflow routed to Test & Debug Agent."
+    if any(k in prompt_no_urls for k in _DEVOPS_KEYWORDS) and registry.has("devops_agent"):
+        return ["devops_agent"], "DevOps change & PR workflow routed to DevOps Agent."
+
+    if plan and plan != ["code_analyst"]:
+        return plan, reason
+
+    # Inspect earlier thread messages to recover which write-capable specialist owns the change.
+    for msg in reversed((state.get("messages") or ())[:-1]):
+        for tc in getattr(msg, "tool_calls", None) or ():
+            tc_name = str(tc.get("name") or "")
+            if tc_name in {"present_document_artifact", "create_or_update_file", "gitlab_create_or_update_file"}:
+                if registry.has("documentation_agent"):
+                    return ["documentation_agent"], "Follow-up PR action routed to Documentation Agent."
+            if tc_name in {"run_repository_tests", "verify_patch_and_tests"}:
+                if registry.has("test_debug_agent"):
+                    return ["test_debug_agent"], "Follow-up PR action routed to Test & Debug Agent."
+            if tc_name == "validate_devops_configs":
+                if registry.has("devops_agent"):
+                    return ["devops_agent"], "Follow-up PR action routed to DevOps Agent."
+
+        text = str(getattr(msg, "content", "") or "").lower()
+        if any(marker in text for marker in ("<document_artifact", "readme.md", "documentation")):
+            if registry.has("documentation_agent"):
+                return ["documentation_agent"], "Follow-up PR action routed to Documentation Agent."
+        if "test execution results" in text or "run_repository_tests" in text:
+            if registry.has("test_debug_agent"):
+                return ["test_debug_agent"], "Follow-up PR action routed to Test & Debug Agent."
+        if any(marker in text for marker in ("validate_devops_configs", "dockerfile", "terraform")):
+            if registry.has("devops_agent"):
+                return ["devops_agent"], "Follow-up PR action routed to DevOps Agent."
+
+    if registry.has("documentation_agent"):
+        return ["documentation_agent"], "PR creation action routed to Documentation Agent."
+    return plan, reason
+
+
 def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[str], str]:
     """Lightweight deterministic fallback for mock/unstructured SLM outputs."""
     lower = user_prompt.lower()
+    prompt_without_urls = _GITHUB_URL_PATTERN.sub("", lower)
     has_repo_context = bool(
         _GITHUB_URL_PATTERN.search(user_prompt)
         or "github" in lower
@@ -283,13 +377,17 @@ def _heuristic_route(user_prompt: str, registry: AgentRegistry) -> tuple[list[st
         or "code" in lower
     )
 
-    wants_docs = registry.has("documentation_agent") and any(k in lower for k in _DOCS_KEYWORDS)
-    wants_test_debug = registry.has("test_debug_agent") and any(
-        k in lower for k in _TEST_DEBUG_KEYWORDS
+    wants_docs = registry.has("documentation_agent") and any(
+        k in prompt_without_urls for k in _DOCS_KEYWORDS
     )
-    wants_devops = registry.has("devops_agent") and any(k in lower for k in _DEVOPS_KEYWORDS)
+    wants_test_debug = registry.has("test_debug_agent") and any(
+        k in prompt_without_urls for k in _TEST_DEBUG_KEYWORDS
+    )
+    wants_devops = registry.has("devops_agent") and any(
+        k in prompt_without_urls for k in _DEVOPS_KEYWORDS
+    )
     wants_analysis = registry.has("code_analyst") and any(
-        k in lower for k in _CODE_REVIEW_KEYWORDS
+        k in prompt_without_urls for k in _CODE_REVIEW_KEYWORDS
     )
 
     if has_repo_context:

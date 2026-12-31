@@ -100,6 +100,47 @@ async def resolve_provider_token(
     return None, False
 
 
+_AUTH_FAILURE_SIGNALS: tuple[str, ...] = (
+    "401",
+    "403",
+    "404",
+    "not found",
+    "unauthorized",
+    "bad credentials",
+    "authentication failed",
+    "could not read username",
+    "repository not found",
+)
+_SUCCESS_PAYLOAD_MARKERS: tuple[str, ...] = (
+    "successfully downloaded",
+    '"status": "completed"',
+    '"semgrep":',
+    '"complexity":',
+    '"tree":',
+    '"findings":',
+    '"counts":',
+)
+
+
+def looks_like_private_repo_error(text: str, *, user_has_oauth: bool = False) -> bool:
+    """
+    Detect upstream VCS/git auth or private-repo 404 failures without falsely matching
+    normal source files or completed static-analysis findings that mention '404' or 'error'.
+    When `user_has_oauth` is True, only explicit credential failures (401/Bad credentials)
+    trigger re-authentication.
+    """
+    lower = text.lower()
+    if any(marker in lower for marker in _SUCCESS_PAYLOAD_MARKERS):
+        return False
+    if "401" in lower or "bad credentials" in lower or "authentication failed" in lower:
+        return True
+    if user_has_oauth:
+        return False
+    if "error" not in lower and "not found" not in lower and "unauthorized" not in lower:
+        return False
+    return any(signal in lower for signal in _AUTH_FAILURE_SIGNALS)
+
+
 # ── GitHub Read Tool Schemas ─────────────────────────────────────────────────
 
 GITHUB_REPO_READ_TOOLS: list[dict[str, Any]] = [

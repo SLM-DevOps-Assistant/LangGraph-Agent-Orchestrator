@@ -26,12 +26,14 @@ from app.agents.devops.tools import (
     get_devops_tools,
     is_allowed_devops_path,
 )
+from app.agents.evidence_guard import finalize_reason_turn
 from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.shared_tools import (
     GET_FILE_CONTENTS,
     GITLAB_CREATE_OR_UPDATE_FILE,
     GITLAB_PUSH_FILES,
     detect_vcs_provider,
+    looks_like_private_repo_error,
     resolve_provider_token,
 )
 from app.core.errors import ToolPermissionError
@@ -43,20 +45,11 @@ from app.infrastructure.llm_client import (
     serialize_messages_for_openai,
 )
 from app.infrastructure.mcp_client import MCPClientProtocol
+from app.infrastructure.streaming import get_stream_emitter, suppress_token_stream
 from app.infrastructure.token_store import TokenStoreProtocol
 
 logger = get_logger("agents.devops")
 
-_AUTH_FAILURE_SIGNALS = (
-    "401",
-    "403",
-    "404",
-    "not found",
-    "unauthorized",
-    "bad credentials",
-    "authentication failed",
-    "repository not found",
-)
 _SHA_PATTERN = re.compile(r"SHA:\s*([0-9a-f]{40})", re.IGNORECASE)
 _EXPLICIT_WRITE_INTENT_RE = re.compile(
     r"\b(?:commit|push|open\s+(?:a\s+)?(?:pr|mr|pull\s+request|merge\s+request)|"
@@ -162,9 +155,26 @@ class DevOpsAgent(BaseAgent):
             self._max_tool_calls,
         )
 
-        ai_message: AIMessage = await self._llm_client.chat(
-            messages=history,
-            tools=tools_available,
+        if tools_available is not None:
+            with suppress_token_stream():
+                ai_message: AIMessage = await self._llm_client.chat(
+                    messages=history,
+                    tools=tools_available,
+                )
+        else:
+            ai_message = await self._llm_client.chat(
+                messages=history,
+                tools=tools_available,
+            )
+        ai_message = await finalize_reason_turn(
+            agent_name=self._metadata.name,
+            state=state,
+            llm_client=self._llm_client,
+            history=history,
+            ai_message=ai_message,
+            provider=provider,
+            max_tool_calls=self._max_tool_calls,
+            allowed_tools=self._metadata.allowed_tools,
         )
 
         if ai_message.tool_calls:
@@ -176,6 +186,10 @@ class DevOpsAgent(BaseAgent):
             default_filename="Dockerfile",
             default_branch="devops/add-docker-and-ci",
         )
+        if tools_available is not None:
+            emitter = get_stream_emitter()
+            if emitter is not None and clean_content:
+                emitter.emit_delta(clean_content)
 
         delta: dict[str, Any] = {
             "messages": [ai_message],
@@ -411,12 +425,11 @@ class DevOpsAgent(BaseAgent):
                     existing_artifacts=existing_artifacts,
                 )
 
-            if not user_has_oauth and self._looks_like_private_repo_error(output):
+            if looks_like_private_repo_error(output, user_has_oauth=user_has_oauth):
                 hint = (
-                    f"\n\n[AUTH_REQUIRED]: This repository could not be accessed without user "
-                    f"{provider_label} OAuth authorization (it may be private). Inform the user "
-                    f"they can click the 'Connect {provider_label}' button to authorize private "
-                    f"{provider_label} repository access."
+                    f"\n\n[AUTH_REQUIRED]: This repository could not be accessed "
+                    f"({'stored OAuth credentials were rejected (401)' if user_has_oauth else f'without user {provider_label} OAuth authorization (it may be private)'}). "
+                    f"Click 'Connect {provider_label}' (or reconnect) to authorize {provider_label} access."
                 )
                 return f"{output}{hint}", True, artifacts
 
@@ -427,7 +440,7 @@ class DevOpsAgent(BaseAgent):
         except Exception as exc:
             logger.error("Tool '%s' failed: %s", tool_name, exc, exc_info=True)
             err_text = f"ToolExecutionError ({tool_name}): {exc}"
-            if not user_has_oauth and self._looks_like_private_repo_error(err_text):
+            if looks_like_private_repo_error(err_text, user_has_oauth=user_has_oauth):
                 return (
                     f"{err_text}\n[AUTH_REQUIRED]: User needs to connect {provider_label} OAuth "
                     f"to access private {provider_label} repositories.",
@@ -545,13 +558,6 @@ class DevOpsAgent(BaseAgent):
         except Exception:
             return None
         return None
-
-    @staticmethod
-    def _looks_like_private_repo_error(text: str) -> bool:
-        lower = text.lower()
-        if "error" not in lower and "not found" not in lower and "unauthorized" not in lower:
-            return False
-        return any(signal in lower for signal in _AUTH_FAILURE_SIGNALS)
 
     def _should_continue(self, state: OrchestratorState) -> str:
         last_message = state["messages"][-1]

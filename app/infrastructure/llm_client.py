@@ -71,9 +71,10 @@ class OpenAICompatibleLLMClient:
         temperature: float | None = None,
     ) -> AIMessage:
         """Execute a chat completion request and map the result to a LangChain AIMessage."""
+        bounded_messages = _compact_messages_to_budget(messages, max_chars=11000)
         kwargs: dict[str, Any] = {
             "model": self._settings.llm_model,
-            "messages": messages,
+            "messages": bounded_messages,
             "temperature": self._settings.llm_temperature if temperature is None else temperature,
             "max_tokens": self._settings.llm_max_tokens,
         }
@@ -84,7 +85,7 @@ class OpenAICompatibleLLMClient:
         logger.debug(
             "LLM chat request | model=%s | messages=%d | tools=%d",
             self._settings.llm_model,
-            len(messages),
+            len(bounded_messages),
             len(tools) if tools else 0,
         )
 
@@ -100,8 +101,20 @@ class OpenAICompatibleLLMClient:
                 content = choice.content or ""
                 parsed_tool_calls = self._parse_tool_calls(choice.tool_calls or [])
         except Exception as exc:
-            logger.error("LLM completion failed: %s", exc, exc_info=True)
-            raise UpstreamServiceError("LLM", str(exc)) from exc
+            if "maximum context length" in str(exc).lower():
+                logger.warning("LLM context limit exceeded; compacting tool messages and retrying once.")
+                kwargs["messages"] = _compact_messages_to_budget(messages, max_chars=6500)
+                try:
+                    response = await self._client.chat.completions.create(**kwargs)
+                    choice = response.choices[0].message
+                    content = choice.content or ""
+                    parsed_tool_calls = self._parse_tool_calls(choice.tool_calls or [])
+                except Exception as retry_exc:
+                    logger.error("LLM completion retry failed: %s", retry_exc, exc_info=True)
+                    raise UpstreamServiceError("LLM", str(retry_exc)) from retry_exc
+            else:
+                logger.error("LLM completion failed: %s", exc, exc_info=True)
+                raise UpstreamServiceError("LLM", str(exc)) from exc
 
         # Compact SLMs (e.g. Qwen2.5-Coder QLoRA) may emit tool calls as `<tool_call>` or fenced JSON
         if tools and not parsed_tool_calls and content:
@@ -172,14 +185,26 @@ class OpenAICompatibleLLMClient:
                 continue
             if not isinstance(obj, dict):
                 continue
-            name = obj.get("name")
-            args = obj.get("arguments", obj.get("args", {}))
-            if isinstance(name, str) and name in allowed_names and isinstance(args, dict):
+            fn_field = obj.get("function")
+            if isinstance(fn_field, dict):
+                name = fn_field.get("name")
+                raw_args = fn_field.get("arguments", fn_field.get("args", {}))
+            else:
+                name = obj.get("name") or (fn_field if isinstance(fn_field, str) else None)
+                raw_args = obj.get("arguments", obj.get("args", {}))
+
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    continue
+
+            if isinstance(name, str) and name in allowed_names and isinstance(raw_args, dict):
                 recovered.append(
                     {
                         "id": f"call_slm_{idx}",
                         "name": name,
-                        "args": args,
+                        "args": raw_args,
                     }
                 )
         return recovered
@@ -382,3 +407,44 @@ def serialize_messages_for_openai(
             serialized.append({"role": "user", "content": str(msg.content)})
 
     return serialized
+
+
+def _compact_messages_to_budget(
+    messages: list[dict[str, Any]],
+    *,
+    max_chars: int = 11000,
+) -> list[dict[str, Any]]:
+    """
+    Bound cumulative prompt characters so compact-context SLMs (e.g. 8192 tokens)
+    never overflow when multiple MCP/Trivy/file tools or long threads accumulate.
+    """
+    total = sum(len(str(m.get("content") or "")) for m in messages)
+    if total <= max_chars:
+        return messages
+
+    compacted = [dict(m) for m in messages]
+    tool_indices = [i for i, m in enumerate(compacted) if m.get("role") == "tool"]
+    if tool_indices:
+        non_tool_chars = sum(
+            len(str(m.get("content") or "")) for m in compacted if m.get("role") != "tool"
+        )
+        remaining_for_tools = max(1200, max_chars - non_tool_chars)
+        per_tool_cap = max(300, remaining_for_tools // len(tool_indices))
+        for idx in tool_indices:
+            raw = str(compacted[idx].get("content") or "")
+            if len(raw) > per_tool_cap:
+                compacted[idx]["content"] = (
+                    raw[: per_tool_cap - 45] + "\n... [truncated to fit model context]"
+                )
+
+    total = sum(len(str(m.get("content") or "")) for m in compacted)
+    if total > max_chars and len(compacted) > 3:
+        # Trim middle historical turns while preserving system prompt and latest turn
+        for idx in range(1, len(compacted) - 2):
+            if total <= max_chars:
+                break
+            raw = str(compacted[idx].get("content") or "")
+            if len(raw) > 500:
+                compacted[idx]["content"] = raw[:360] + "\n... [earlier turn trimmed]"
+                total -= len(raw) - len(compacted[idx]["content"])
+    return compacted

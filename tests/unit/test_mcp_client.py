@@ -91,3 +91,32 @@ async def test_sandbox_tools_route_to_sandbox_server() -> None:
     called_headers = mock_http.post.call_args.kwargs["headers"]
     assert called_url == "http://sandbox-mcp:8083/tools/execute"
     assert called_headers["Authorization"] == "Bearer gho_user_token"
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_strips_null_arguments_before_sending() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    client = HTTPMCPClient(Settings(mcp_server_url="http://github-mcp:8082"))
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.headers = {"content-type": "application/json"}
+    fake_resp.text = '{"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}'
+
+    mock_http = AsyncMock()
+    mock_http.post.return_value = fake_resp
+    mock_http.__aenter__.return_value = mock_http
+
+    with patch("app.infrastructure.mcp_client.httpx.AsyncClient", return_value=mock_http):
+        await client.execute_tool(
+            "get_repository_tree",
+            {"owner": "estate-rental-platform", "repo": "config-service-rental-estate", "tree_sha": None},
+            allowed_tools={"get_repository_tree"},
+            agent_name="documentation_agent",
+        )
+
+    sent_payload = mock_http.post.call_args.kwargs["json"]
+    assert sent_payload["params"]["arguments"] == {
+        "owner": "estate-rental-platform",
+        "repo": "config-service-rental-estate",
+    }

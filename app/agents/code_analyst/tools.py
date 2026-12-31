@@ -46,6 +46,7 @@ ACTIONS_GET = "actions_get"
 GET_JOB_LOGS = "get_job_logs"
 RUN_STATIC_ANALYSIS = "run_static_analysis"
 RUN_REPOSITORY_TESTS = "run_repository_tests"
+RUN_TRIVY_SCAN = "run_trivy_scan"
 
 CODE_ANALYST_ALLOWED_TOOLS: tuple[str, ...] = (
     GET_REPOSITORY_TREE,
@@ -72,6 +73,7 @@ CODE_ANALYST_ALLOWED_TOOLS: tuple[str, ...] = (
     GITLAB_GET_JOB_LOG,
     RUN_STATIC_ANALYSIS,
     RUN_REPOSITORY_TESTS,
+    RUN_TRIVY_SCAN,
 )
 
 CODE_ANALYST_TOOLS: list[dict[str, Any]] = [
@@ -220,9 +222,33 @@ CODE_ANALYST_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": RUN_TRIVY_SCAN,
+            "description": (
+                "Scan a repository with Trivy inside an isolated sandbox for CVEs, exposed "
+                "secrets, and Terraform/Kubernetes/Helm/Dockerfile misconfigurations."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo_url": {
+                        "type": "string",
+                        "description": "Full HTTPS GitHub or GitLab URL.",
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Optional branch or tag to scan.",
+                    },
+                },
+                "required": ["repo_url"],
+            },
+        },
+    },
 ]
 
-CODE_ANALYST_SANDBOX_TOOLS: list[dict[str, Any]] = CODE_ANALYST_TOOLS[-2:]
+CODE_ANALYST_SANDBOX_TOOLS: list[dict[str, Any]] = CODE_ANALYST_TOOLS[-3:]
 CODE_ANALYST_GITLAB_TOOLS: list[dict[str, Any]] = [
     *GITLAB_REPO_READ_TOOLS,
     *GITLAB_MR_READ_TOOLS,
