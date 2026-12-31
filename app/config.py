@@ -176,6 +176,40 @@ class Settings(BaseSettings):
         description="Block autonomous DevOpsAgent write tool calls unless explicitly requested or approved by user.",
     )
 
+    # GitHub App (Short-lived, repo-scoped read-only tokens for automated scanning)
+    github_app_id: str = Field(default="", description="Numeric GitHub App ID.")
+    github_app_slug: str = Field(
+        default="",
+        description="URL slug of the GitHub App (used to construct installation URLs).",
+    )
+    github_app_private_key: str = Field(
+        default="",
+        description="PEM-encoded RSA private key for signing GitHub App JWTs (supports escaped \\n).",
+    )
+    github_app_callback_url: str = Field(
+        default="http://localhost:8000/api/v1/github-app/callback",
+        description="Setup/callback URL configured on the GitHub App.",
+    )
+
+    # Automated Trivy Security Scanner
+    scanner_enabled: bool = Field(default=True)
+    scanner_poll_interval_seconds: int = Field(default=60, ge=10, le=3600)
+    scanner_min_interval_minutes: int = Field(
+        default=360,
+        ge=360,
+        le=10080,
+        description="Minimum allowed scan schedule interval in minutes (6 hours matches Trivy DB updates).",
+    )
+    scanner_default_interval_minutes: int = Field(
+        default=360,
+        ge=360,
+        le=10080,
+        description="Default scan schedule interval in minutes (6 hours).",
+    )
+    scanner_max_concurrent: int = Field(default=2, ge=1, le=10)
+    scanner_max_repos_per_user: int = Field(default=20, ge=1, le=100)
+    scanner_trivy_db_refresh_hours: int = Field(default=6, ge=1, le=48)
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""
@@ -188,6 +222,11 @@ class Settings(BaseSettings):
         return bool(
             self.github_oauth_client_id.strip() and self.github_oauth_client_secret.strip()
         )
+
+    @property
+    def github_app_configured(self) -> bool:
+        """Return True when GitHub App ID and private key are configured."""
+        return bool(self.github_app_id.strip() and self.github_app_private_key.strip())
 
     @property
     def gitlab_oauth_configured(self) -> bool:

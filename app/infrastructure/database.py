@@ -30,25 +30,20 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import Settings
 from app.core.logging import get_logger
+from app.infrastructure.db_base import Base
+from app.infrastructure.db_base import utcnow as _utcnow
+from app.infrastructure.scan_repository import NullScanRepository, ScanRepository
 
 logger = get_logger("infrastructure.database")
-
-
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
 
 
 def _derive_title(prompt: str) -> str:
     cleaned = " ".join(prompt.strip().split())
     return cleaned if len(cleaned) <= 52 else f"{cleaned[:49]}…"
-
-
-class Base(DeclarativeBase):
-    """Declarative base for orchestrator relational models."""
 
 
 class UserRecord(Base):
@@ -147,6 +142,8 @@ class DatabaseProtocol(Protocol):
 
     @property
     def enabled(self) -> bool: ...
+    @property
+    def scans(self) -> ScanRepository | NullScanRepository: ...
     async def upsert_user(self, *, user_id: str, login: str, avatar_url: str | None) -> None: ...
     async def create_session(
         self,
@@ -199,9 +196,16 @@ class DatabaseProtocol(Protocol):
 class NullDatabase:
     """No-op database used when `DATABASE_URL` is unset (e.g., local AUTH_MODE=none)."""
 
+    def __init__(self) -> None:
+        self._scans = NullScanRepository()
+
     @property
     def enabled(self) -> bool:
         return False
+
+    @property
+    def scans(self) -> NullScanRepository:
+        return self._scans
 
     async def upsert_user(self, *, user_id: str, login: str, avatar_url: str | None) -> None:
         return None
@@ -283,10 +287,15 @@ class PostgresDatabase:
         self._session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             self._engine, expire_on_commit=False
         )
+        self._scans = ScanRepository(self._session_factory)
 
     @property
     def enabled(self) -> bool:
         return True
+
+    @property
+    def scans(self) -> ScanRepository:
+        return self._scans
 
     async def init_schema(self) -> None:
         """Create missing database tables idempotently at startup."""

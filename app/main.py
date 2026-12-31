@@ -18,9 +18,11 @@ from app.core.session import SessionManager
 from app.graph.builder import build_orchestrator_graph
 from app.infrastructure.checkpointer import create_checkpointer
 from app.infrastructure.database import DatabaseProtocol, create_database
+from app.infrastructure.github_app import GitHubAppClient
 from app.infrastructure.llm_client import LLMClientProtocol, OpenAICompatibleLLMClient
 from app.infrastructure.mcp_client import HTTPMCPClient, MCPClientProtocol
 from app.infrastructure.token_store import TokenStoreProtocol, create_token_store
+from app.services.scan_orchestrator import ScanOrchestrator
 
 logger = get_logger("main")
 
@@ -84,11 +86,21 @@ def create_app(
                 checkpointer=checkpointer,
             )
 
+            resolved_github_app = GitHubAppClient(app_settings)
             app.state.settings = app_settings
             app.state.registry = resolved_registry
             app.state.token_store = resolved_token_store
             app.state.database = resolved_database
             app.state.mcp_client = resolved_mcp
+            app.state.llm_client = resolved_llm
+            app.state.github_app = resolved_github_app
+            app.state.scan_orchestrator = ScanOrchestrator(
+                settings=app_settings,
+                database=resolved_database,
+                mcp_client=resolved_mcp,
+                llm_client=resolved_llm,
+                github_app=resolved_github_app,
+            )
             app.state.graph = compiled_graph
             app.state.session_manager = SessionManager(
                 secret=app_settings.resolved_session_secret,
