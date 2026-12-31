@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 
+from app.agents.project_context import extract_project_context
 from app.agents.shared_tools import detect_vcs_provider
 from app.core.errors import AgentNotFoundError
 from app.core.logging import get_logger
@@ -26,6 +27,29 @@ from app.security import OutputGuard, PromptGuard, SecretScanner
 
 logger = get_logger("api.v1.orchestrate")
 router = APIRouter(prefix="/api/v1", tags=["Orchestrator Gateway"])
+
+
+async def _attach_project_context(
+    *,
+    db: object,
+    user_id: str | None,
+    project_id: str | None,
+    metadata: dict[str, object],
+) -> None:
+    """Resolve project context from Postgres when enabled, or normalize client-supplied local context."""
+    if project_id:
+        metadata["project_id"] = project_id
+    if getattr(db, "enabled", False) and user_id and project_id:
+        project = await db.get_project(user_id, project_id)  # type: ignore[attr-defined]
+        if project is not None:
+            metadata["project_context"] = project
+            return
+    # Local/open-dev fallback: normalize any client-supplied project_context so size caps apply.
+    normalized = extract_project_context(metadata)
+    if normalized is not None:
+        metadata["project_context"] = normalized
+    else:
+        metadata.pop("project_context", None)
 
 
 @router.post(
@@ -63,13 +87,20 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     if user_id:
         metadata["user_id"] = user_id
 
+    db = request.app.state.database
+    await _attach_project_context(
+        db=db,
+        user_id=user_id,
+        project_id=body.project_id,
+        metadata=metadata,
+    )
+
     prompt_guard = PromptGuard(
         enabled=settings.security_prompt_guard_enabled,
         block_direct_injection=settings.security_block_direct_injection,
         max_tool_chars=settings.security_max_untrusted_tool_chars,
     )
     prompt_scan = prompt_guard.inspect_user_prompt(body.prompt)
-    db = request.app.state.database
     if prompt_scan.blocked:
         logger.warning(
             "Blocked direct prompt injection | user_id=%s | rules=%s",
@@ -128,7 +159,8 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
     auth_url: str | None = None
     if auth_required:
         auth_provider = str(
-            final_state.get("auth_provider") or detect_vcs_provider(final_state.get("messages") or [])
+            final_state.get("auth_provider")
+            or detect_vcs_provider(final_state.get("messages") or [], metadata=metadata)
         )
         effective_user = str(user_id or body.thread_id)
         auth_url = f"/api/v1/auth/{auth_provider}/login?{urlencode({'user_id': effective_user})}"
@@ -177,6 +209,7 @@ async def orchestrate(body: OrchestrateRequest, request: Request) -> Orchestrate
             auth_required=auth_required,
             auth_provider=auth_provider,
             artifacts=[art.model_dump() for art in artifacts],
+            project_id=body.project_id,
         )
         await db.record_audit(
             user_id=user_id,
@@ -240,6 +273,12 @@ async def orchestrate_stream(body: OrchestrateRequest, request: Request) -> Stre
     user_id = await resolve_user_id(request, explicit_user_id=raw_user_id)
     if user_id:
         metadata["user_id"] = user_id
+    await _attach_project_context(
+        db=db,
+        user_id=user_id,
+        project_id=body.project_id,
+        metadata=metadata,
+    )
 
     prompt_guard = PromptGuard(
         enabled=settings.security_prompt_guard_enabled,
@@ -297,7 +336,7 @@ async def orchestrate_stream(body: OrchestrateRequest, request: Request) -> Stre
                 if auth_required:
                     auth_provider = str(
                         final_state.get("auth_provider")
-                        or detect_vcs_provider(final_state.get("messages") or [])
+                        or detect_vcs_provider(final_state.get("messages") or [], metadata=metadata)
                     )
                     effective_user = str(user_id or body.thread_id)
                     auth_url = f"/api/v1/auth/{auth_provider}/login?{urlencode({'user_id': effective_user})}"
@@ -338,6 +377,7 @@ async def orchestrate_stream(body: OrchestrateRequest, request: Request) -> Stre
                         auth_required=auth_required,
                         auth_provider=auth_provider,
                         artifacts=[art.model_dump() for art in artifacts],
+                        project_id=body.project_id,
                     )
                     await db.record_audit(
                         user_id=user_id,

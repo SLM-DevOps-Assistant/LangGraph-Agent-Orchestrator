@@ -51,6 +51,11 @@ class OrchestrateRequest(BaseModel):
         description="Optional explicit agent override (bypasses automatic intent routing when provided).",
         examples=["code_analyst"],
     )
+    project_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional Project workspace identifier providing shared repo, instructions, and knowledge files.",
+    )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Optional extensible metadata (e.g., auth context, UI preferences).",

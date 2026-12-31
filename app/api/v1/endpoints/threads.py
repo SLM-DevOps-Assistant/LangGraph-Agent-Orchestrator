@@ -13,12 +13,17 @@ router = APIRouter(prefix="/api/v1", tags=["Threads & Audit"])
 async def list_threads(
     request: Request,
     user_id: str | None = Query(default=None, min_length=1, max_length=128),
+    project_id: str | None = Query(default=None, min_length=1, max_length=128),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, object]:
     """Return cross-device threads and messages owned by the verified user."""
     effective_user = await resolve_user_id(request, explicit_user_id=user_id, require_when_open=True)
     db = request.app.state.database
-    threads = await db.list_threads(effective_user, limit=limit) if db.enabled else []
+    threads = (
+        await db.list_threads(effective_user, limit=limit, project_id=project_id)
+        if db.enabled
+        else []
+    )
     return {"enabled": db.enabled, "threads": threads}
 
 

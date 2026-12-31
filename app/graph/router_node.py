@@ -9,6 +9,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage
 
+from app.agents.project_context import append_project_context, extract_project_repo_url
 from app.agents.registry import AgentRegistry
 from app.core.logging import get_logger
 from app.graph.prompts import build_supervisor_prompt
@@ -139,8 +140,21 @@ def create_supervisor_router_node(
         if emitter is not None:
             emitter.emit_status("Routing request", stage="routing")
 
+        project_repo_url = extract_project_repo_url(state.get("metadata"))
+        effective_routing_prompt = (
+            f"{latest_prompt}\n(Active project repository: {project_repo_url})"
+            if project_repo_url and project_repo_url not in latest_prompt
+            else latest_prompt
+        )
         routing_messages = [
-            {"role": "system", "content": build_supervisor_prompt(registry)},
+            {
+                "role": "system",
+                "content": append_project_context(
+                    build_supervisor_prompt(registry),
+                    state.get("metadata"),
+                    include_files=False,
+                ),
+            },
             {"role": "user", "content": latest_prompt},
         ]
 
@@ -148,13 +162,13 @@ def create_supervisor_router_node(
             with suppress_token_stream():
                 ai_msg = await llm_client.chat(messages=routing_messages, tools=None, temperature=0.0)
             raw_content = str(ai_msg.content or "").strip()
-            plan, reason = _parse_routing_decision(raw_content, registry, latest_prompt)
+            plan, reason = _parse_routing_decision(raw_content, registry, effective_routing_prompt)
         except Exception as exc:
             logger.warning(
                 "Supervisor LLM classification failed (%s); falling back to heuristic routing.",
                 exc,
             )
-            plan, reason = _heuristic_route(latest_prompt, registry)
+            plan, reason = _heuristic_route(effective_routing_prompt, registry)
 
         if emitter is not None and plan:
             names = [registry.get(a).metadata.display_name for a in plan if registry.has(a)]

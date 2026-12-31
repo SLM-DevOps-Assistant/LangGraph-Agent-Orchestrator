@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 
 from app.agents.base import AgentMetadata, BaseAgent
+from app.agents.project_context import append_project_context
 from app.agents.code_analyst.prompts import CODE_ANALYST_SYSTEM_PROMPT
 from app.agents.code_analyst.tools import (
     CODE_ANALYST_ALLOWED_TOOLS,
@@ -116,13 +117,13 @@ class CodeAnalystAgent(BaseAgent):
     async def _reason_node(self, state: OrchestratorState) -> dict[str, Any]:
         """Call the SLM/LLM with conversation history and provider-scoped Code Analyst tools."""
         tool_calls_so_far = state.get("tool_call_count", 0)
-        provider = detect_vcs_provider(state["messages"])
+        provider = detect_vcs_provider(state["messages"], metadata=state.get("metadata"))
         tools_available = (
             get_code_analyst_tools(provider) if tool_calls_so_far < self._max_tool_calls else None
         )
 
         history = serialize_messages_for_openai(
-            system_prompt=CODE_ANALYST_SYSTEM_PROMPT,
+            system_prompt=append_project_context(CODE_ANALYST_SYSTEM_PROMPT, state.get("metadata")),
             messages=state["messages"],
         )
         if tools_available is None:
@@ -159,7 +160,7 @@ class CodeAnalystAgent(BaseAgent):
 
     async def _resolve_user_token(self, state: OrchestratorState) -> tuple[str | None, bool]:
         """Resolve per-user OAuth token for the active VCS provider (GitHub or GitLab)."""
-        provider = detect_vcs_provider(state["messages"])
+        provider = detect_vcs_provider(state["messages"], metadata=state.get("metadata"))
         return await resolve_provider_token(state, self._token_store, provider)
 
     async def _tool_node(self, state: OrchestratorState) -> dict[str, Any]:
@@ -172,7 +173,7 @@ class CodeAnalystAgent(BaseAgent):
 
         current_count = state.get("tool_call_count", 0)
         allowed = set(self._metadata.allowed_tools)
-        provider = detect_vcs_provider(state["messages"])
+        provider = detect_vcs_provider(state["messages"], metadata=state.get("metadata"))
         auth_token, user_has_oauth = await resolve_provider_token(
             state, self._token_store, provider
         )

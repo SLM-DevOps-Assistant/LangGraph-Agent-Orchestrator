@@ -21,7 +21,9 @@ from sqlalchemy import (
     delete,
     desc,
     func,
+    inspect,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import (
@@ -80,13 +82,59 @@ class UserSessionRecord(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ProjectRecord(Base):
+    """Per-user project workspace grouping threads, instructions, repo binding, and knowledge files."""
+
+    __tablename__ = "projects"
+
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    custom_instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    repo_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    default_branch: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+
+
+class ProjectFileRecord(Base):
+    """Uploaded knowledge document/snippet attached to a project."""
+
+    __tablename__ = "project_files"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "project_id"],
+            ["projects.user_id", "projects.id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(256), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class ThreadRecord(Base):
     """Per-user conversation thread scoped by composite `(user_id, id)` primary key."""
 
     __tablename__ = "threads"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "project_id"],
+            ["projects.user_id", "projects.id"],
+            ondelete="SET NULL",
+        ),
+    )
 
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    project_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False, default="New chat")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -176,10 +224,50 @@ class DatabaseProtocol(Protocol):
         auth_required: bool,
         auth_provider: str | None,
         artifacts: list[dict[str, Any]],
+        project_id: str | None = None,
     ) -> None: ...
-    async def list_threads(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]: ...
+    async def list_threads(
+        self, user_id: str, *, limit: int = 50, project_id: str | None = None
+    ) -> list[dict[str, Any]]: ...
     async def get_thread(self, user_id: str, thread_id: str) -> dict[str, Any] | None: ...
     async def delete_thread(self, user_id: str, thread_id: str) -> bool: ...
+    async def list_projects(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]: ...
+    async def get_project(self, user_id: str, project_id: str) -> dict[str, Any] | None: ...
+    async def create_project(
+        self,
+        *,
+        user_id: str,
+        name: str,
+        description: str = "",
+        custom_instructions: str = "",
+        repo_url: str | None = None,
+        default_branch: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]: ...
+    async def update_project(
+        self,
+        *,
+        user_id: str,
+        project_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        custom_instructions: str | None = None,
+        repo_url: str | None = ...,
+        default_branch: str | None = ...,
+    ) -> dict[str, Any] | None: ...
+    async def delete_project(self, user_id: str, project_id: str) -> bool: ...
+    async def add_project_file(
+        self,
+        *,
+        user_id: str,
+        project_id: str,
+        filename: str,
+        content: str,
+        file_id: str | None = None,
+    ) -> dict[str, Any] | None: ...
+    async def delete_project_file(
+        self, user_id: str, project_id: str, file_id: str
+    ) -> bool: ...
     async def record_audit(
         self,
         *,
@@ -226,13 +314,38 @@ class NullDatabase:
     async def append_chat_turn(self, **kwargs: Any) -> None:
         return None
 
-    async def list_threads(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    async def list_threads(
+        self, user_id: str, *, limit: int = 50, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
         return []
 
     async def get_thread(self, user_id: str, thread_id: str) -> dict[str, Any] | None:
         return None
 
     async def delete_thread(self, user_id: str, thread_id: str) -> bool:
+        return False
+
+    async def list_projects(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        return []
+
+    async def get_project(self, user_id: str, project_id: str) -> dict[str, Any] | None:
+        return None
+
+    async def create_project(self, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    async def update_project(self, **kwargs: Any) -> dict[str, Any] | None:
+        return None
+
+    async def delete_project(self, user_id: str, project_id: str) -> bool:
+        return False
+
+    async def add_project_file(self, **kwargs: Any) -> dict[str, Any] | None:
+        return None
+
+    async def delete_project_file(
+        self, user_id: str, project_id: str, file_id: str
+    ) -> bool:
         return False
 
     async def record_audit(self, **kwargs: Any) -> None:
@@ -275,6 +388,35 @@ def _serialize_message(msg: MessageRecord) -> dict[str, Any]:
     return payload
 
 
+def _serialize_project_file(f: ProjectFileRecord) -> dict[str, Any]:
+    return {
+        "id": f.id,
+        "filename": f.filename,
+        "content": f.content,
+        "createdAt": int(f.created_at.timestamp() * 1000),
+    }
+
+
+def _serialize_project(
+    project: ProjectRecord,
+    files: list[ProjectFileRecord],
+) -> dict[str, Any]:
+    return {
+        "id": project.id,
+        "name": project.name,
+        "description": project.description,
+        "customInstructions": project.custom_instructions,
+        "repoUrl": project.repo_url,
+        "defaultBranch": project.default_branch,
+        "files": [_serialize_project_file(f) for f in files],
+        "createdAt": int(project.created_at.timestamp() * 1000),
+        "updatedAt": int(project.updated_at.timestamp() * 1000),
+    }
+
+
+_UNSET: Any = object()
+
+
 class PostgresDatabase:
     """Async SQLAlchemy repository backed by PostgreSQL (or SQLite for isolated tests)."""
 
@@ -289,9 +431,20 @@ class PostgresDatabase:
         return True
 
     async def init_schema(self) -> None:
-        """Create missing database tables idempotently at startup."""
+        """Create missing database tables idempotently at startup and migrate additive columns."""
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(self._ensure_thread_project_column)
+
+    @staticmethod
+    def _ensure_thread_project_column(sync_conn: Any) -> None:
+        """Add `threads.project_id` column on pre-existing databases that predate Projects."""
+        inspector = inspect(sync_conn)
+        if not inspector.has_table("threads"):
+            return
+        cols = {col["name"] for col in inspector.get_columns("threads")}
+        if "project_id" not in cols:
+            sync_conn.execute(text("ALTER TABLE threads ADD COLUMN project_id VARCHAR(128)"))
 
     async def close(self) -> None:
         await self._engine.dispose()
@@ -441,14 +594,23 @@ class PostgresDatabase:
         auth_required: bool,
         auth_provider: str | None,
         artifacts: list[dict[str, Any]],
+        project_id: str | None = None,
     ) -> None:
         now = _utcnow()
         async with self._session_factory() as session:
+            valid_project_id: str | None = None
+            if project_id:
+                proj = await session.get(ProjectRecord, (user_id, project_id))
+                if proj is not None:
+                    valid_project_id = project_id
+                    proj.updated_at = now
+
             thread = await session.get(ThreadRecord, (user_id, thread_id))
             if thread is None:
                 thread = ThreadRecord(
                     user_id=user_id,
                     id=thread_id,
+                    project_id=valid_project_id,
                     title=_derive_title(prompt),
                     created_at=now,
                     updated_at=now,
@@ -458,6 +620,8 @@ class PostgresDatabase:
             else:
                 if thread.title == "New chat":
                     thread.title = _derive_title(prompt)
+                if valid_project_id and not thread.project_id:
+                    thread.project_id = valid_project_id
                 thread.updated_at = now
 
             session.add(
@@ -488,13 +652,15 @@ class PostgresDatabase:
             )
             await session.commit()
 
-    async def list_threads(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    async def list_threads(
+        self, user_id: str, *, limit: int = 50, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
         async with self._session_factory() as session:
+            stmt = select(ThreadRecord).where(ThreadRecord.user_id == user_id)
+            if project_id is not None:
+                stmt = stmt.where(ThreadRecord.project_id == project_id)
             threads_result = await session.execute(
-                select(ThreadRecord)
-                .where(ThreadRecord.user_id == user_id)
-                .order_by(desc(ThreadRecord.updated_at))
-                .limit(limit)
+                stmt.order_by(desc(ThreadRecord.updated_at)).limit(limit)
             )
             threads = list(threads_result.scalars().all())
             if not threads:
@@ -513,16 +679,19 @@ class PostgresDatabase:
             for msg in msgs_result.scalars().all():
                 grouped.setdefault(msg.thread_id, []).append(_serialize_message(msg))
 
-            return [
-                {
+            result_rows: list[dict[str, Any]] = []
+            for t in threads:
+                row: dict[str, Any] = {
                     "id": t.id,
                     "title": t.title,
                     "messages": grouped.get(t.id, []),
                     "createdAt": int(t.created_at.timestamp() * 1000),
                     "updatedAt": int(t.updated_at.timestamp() * 1000),
                 }
-                for t in threads
-            ]
+                if t.project_id:
+                    row["projectId"] = t.project_id
+                result_rows.append(row)
+            return result_rows
 
     async def get_thread(self, user_id: str, thread_id: str) -> dict[str, Any] | None:
         async with self._session_factory() as session:
@@ -534,13 +703,16 @@ class PostgresDatabase:
                 .where(MessageRecord.user_id == user_id, MessageRecord.thread_id == thread_id)
                 .order_by(MessageRecord.seq.asc())
             )
-            return {
+            row: dict[str, Any] = {
                 "id": thread.id,
                 "title": thread.title,
                 "messages": [_serialize_message(m) for m in msgs_result.scalars().all()],
                 "createdAt": int(thread.created_at.timestamp() * 1000),
                 "updatedAt": int(thread.updated_at.timestamp() * 1000),
             }
+            if thread.project_id:
+                row["projectId"] = thread.project_id
+            return row
 
     async def delete_thread(self, user_id: str, thread_id: str) -> bool:
         async with self._session_factory() as session:
@@ -551,6 +723,194 @@ class PostgresDatabase:
             )
             await session.commit()
             return bool(res.rowcount and res.rowcount > 0)
+
+    async def list_projects(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        async with self._session_factory() as session:
+            proj_result = await session.execute(
+                select(ProjectRecord)
+                .where(ProjectRecord.user_id == user_id)
+                .order_by(desc(ProjectRecord.updated_at))
+                .limit(limit)
+            )
+            projects = list(proj_result.scalars().all())
+            if not projects:
+                return []
+
+            proj_ids = [p.id for p in projects]
+            files_result = await session.execute(
+                select(ProjectFileRecord)
+                .where(
+                    ProjectFileRecord.user_id == user_id,
+                    ProjectFileRecord.project_id.in_(proj_ids),
+                )
+                .order_by(ProjectFileRecord.created_at.asc())
+            )
+            grouped_files: dict[str, list[ProjectFileRecord]] = {pid: [] for pid in proj_ids}
+            for f in files_result.scalars().all():
+                grouped_files.setdefault(f.project_id, []).append(f)
+
+            return [_serialize_project(p, grouped_files.get(p.id, [])) for p in projects]
+
+    async def get_project(self, user_id: str, project_id: str) -> dict[str, Any] | None:
+        async with self._session_factory() as session:
+            project = await session.get(ProjectRecord, (user_id, project_id))
+            if project is None:
+                return None
+            files_result = await session.execute(
+                select(ProjectFileRecord)
+                .where(
+                    ProjectFileRecord.user_id == user_id,
+                    ProjectFileRecord.project_id == project_id,
+                )
+                .order_by(ProjectFileRecord.created_at.asc())
+            )
+            return _serialize_project(project, list(files_result.scalars().all()))
+
+    async def create_project(
+        self,
+        *,
+        user_id: str,
+        name: str,
+        description: str = "",
+        custom_instructions: str = "",
+        repo_url: str | None = None,
+        default_branch: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utcnow()
+        pid = (project_id or str(uuid.uuid4())).strip()
+        record = ProjectRecord(
+            user_id=user_id,
+            id=pid,
+            name=name.strip(),
+            description=description.strip(),
+            custom_instructions=custom_instructions.strip(),
+            repo_url=repo_url.strip() if repo_url and repo_url.strip() else None,
+            default_branch=(
+                default_branch.strip() if default_branch and default_branch.strip() else None
+            ),
+            created_at=now,
+            updated_at=now,
+        )
+        async with self._session_factory() as session:
+            session.add(record)
+            await session.commit()
+        return _serialize_project(record, [])
+
+    async def update_project(
+        self,
+        *,
+        user_id: str,
+        project_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        custom_instructions: str | None = None,
+        repo_url: str | None = _UNSET,
+        default_branch: str | None = _UNSET,
+    ) -> dict[str, Any] | None:
+        now = _utcnow()
+        async with self._session_factory() as session:
+            project = await session.get(ProjectRecord, (user_id, project_id))
+            if project is None:
+                return None
+            if name is not None and name.strip():
+                project.name = name.strip()
+            if description is not None:
+                project.description = description.strip()
+            if custom_instructions is not None:
+                project.custom_instructions = custom_instructions.strip()
+            if repo_url is not _UNSET:
+                project.repo_url = repo_url.strip() if repo_url and repo_url.strip() else None
+            if default_branch is not _UNSET:
+                project.default_branch = (
+                    default_branch.strip() if default_branch and default_branch.strip() else None
+                )
+            project.updated_at = now
+            await session.commit()
+
+            files_result = await session.execute(
+                select(ProjectFileRecord)
+                .where(
+                    ProjectFileRecord.user_id == user_id,
+                    ProjectFileRecord.project_id == project_id,
+                )
+                .order_by(ProjectFileRecord.created_at.asc())
+            )
+            return _serialize_project(project, list(files_result.scalars().all()))
+
+    async def delete_project(self, user_id: str, project_id: str) -> bool:
+        async with self._session_factory() as session:
+            # Detach threads first for SQLite compatibility when FK pragmas are off
+            await session.execute(
+                update(ThreadRecord)
+                .where(
+                    ThreadRecord.user_id == user_id,
+                    ThreadRecord.project_id == project_id,
+                )
+                .values(project_id=None)
+            )
+            await session.execute(
+                delete(ProjectFileRecord).where(
+                    ProjectFileRecord.user_id == user_id,
+                    ProjectFileRecord.project_id == project_id,
+                )
+            )
+            res = await session.execute(
+                delete(ProjectRecord).where(
+                    ProjectRecord.user_id == user_id,
+                    ProjectRecord.id == project_id,
+                )
+            )
+            await session.commit()
+            return bool(res.rowcount and res.rowcount > 0)
+
+    async def add_project_file(
+        self,
+        *,
+        user_id: str,
+        project_id: str,
+        filename: str,
+        content: str,
+        file_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _utcnow()
+        async with self._session_factory() as session:
+            project = await session.get(ProjectRecord, (user_id, project_id))
+            if project is None:
+                return None
+            record = ProjectFileRecord(
+                id=(file_id or str(uuid.uuid4())).strip(),
+                user_id=user_id,
+                project_id=project_id,
+                filename=filename.strip(),
+                content=content,
+                created_at=now,
+            )
+            project.updated_at = now
+            session.add(record)
+            await session.commit()
+            return _serialize_project_file(record)
+
+    async def delete_project_file(
+        self, user_id: str, project_id: str, file_id: str
+    ) -> bool:
+        now = _utcnow()
+        async with self._session_factory() as session:
+            res = await session.execute(
+                delete(ProjectFileRecord).where(
+                    ProjectFileRecord.user_id == user_id,
+                    ProjectFileRecord.project_id == project_id,
+                    ProjectFileRecord.id == file_id,
+                )
+            )
+            if res.rowcount and res.rowcount > 0:
+                project = await session.get(ProjectRecord, (user_id, project_id))
+                if project is not None:
+                    project.updated_at = now
+                await session.commit()
+                return True
+            await session.commit()
+            return False
 
     async def record_audit(
         self,

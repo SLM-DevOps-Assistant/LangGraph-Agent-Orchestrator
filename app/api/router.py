@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import agents, auth, changes, docs, health, orchestrate, threads
+from app.api.v1.endpoints import agents, auth, changes, docs, health, orchestrate, projects, threads
 
 api_router = APIRouter()
 api_router.include_router(health.router)
@@ -15,4 +15,5 @@ api_router.include_router(auth.gitlab_router)
 api_router.include_router(changes.router)
 api_router.include_router(docs.router)
 api_router.include_router(orchestrate.router)
+api_router.include_router(projects.router)
 api_router.include_router(threads.router)

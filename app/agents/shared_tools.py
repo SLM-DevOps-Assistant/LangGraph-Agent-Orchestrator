@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Literal
 
+from app.agents.project_context import extract_project_repo_url
 from app.api.v1.endpoints.auth import gitlab_token_key
 from app.infrastructure.token_store import TokenStoreProtocol
 
@@ -45,10 +46,15 @@ DOCKERHUB_GET_REPOSITORY = "dockerhub_get_repository"
 DOCKERHUB_LIST_TAGS = "dockerhub_list_tags"
 
 
-def detect_vcs_provider(messages: Sequence[Any]) -> VCSProvider:
+def detect_vcs_provider(
+    messages: Sequence[Any],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> VCSProvider:
     """
     Detect whether the active conversation targets GitLab or GitHub by inspecting
-    recent user messages. Defaults to `'github'` when no GitLab reference is present.
+    recent user messages, falling back to the active Project's bound repository URL.
+    Defaults to `'github'` when no GitLab reference is present.
     """
     for msg in reversed(messages):
         if getattr(msg, "type", None) != "human":
@@ -58,6 +64,10 @@ def detect_vcs_provider(messages: Sequence[Any]) -> VCSProvider:
             return "gitlab"
         if "github.com" in text or "github" in text:
             return "github"
+
+    project_repo = (extract_project_repo_url(metadata) or "").lower()
+    if "gitlab.com" in project_repo or "gitlab" in project_repo:
+        return "gitlab"
     return "github"
 
 
