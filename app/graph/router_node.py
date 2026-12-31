@@ -14,6 +14,7 @@ from app.core.logging import get_logger
 from app.graph.prompts import build_supervisor_prompt
 from app.graph.state import OrchestratorState
 from app.infrastructure.llm_client import LLMClientProtocol
+from app.infrastructure.streaming import get_stream_emitter, suppress_token_stream
 
 logger = get_logger("graph.router_node")
 
@@ -133,14 +134,19 @@ def create_supervisor_router_node(
                 "routing_reason": "No user prompt provided to classify.",
             }
 
-        # 2. LLM intent classification
+        # 2. LLM intent classification (mute raw JSON tokens from user stream)
+        emitter = get_stream_emitter()
+        if emitter is not None:
+            emitter.emit_status("Routing request", stage="routing")
+
         routing_messages = [
             {"role": "system", "content": build_supervisor_prompt(registry)},
             {"role": "user", "content": latest_prompt},
         ]
 
         try:
-            ai_msg = await llm_client.chat(messages=routing_messages, tools=None, temperature=0.0)
+            with suppress_token_stream():
+                ai_msg = await llm_client.chat(messages=routing_messages, tools=None, temperature=0.0)
             raw_content = str(ai_msg.content or "").strip()
             plan, reason = _parse_routing_decision(raw_content, registry, latest_prompt)
         except Exception as exc:
@@ -149,6 +155,14 @@ def create_supervisor_router_node(
                 exc,
             )
             plan, reason = _heuristic_route(latest_prompt, registry)
+
+        if emitter is not None and plan:
+            names = [registry.get(a).metadata.display_name for a in plan if registry.has(a)]
+            emitter.emit_status(
+                f"Assigned to {' → '.join(names)}",
+                stage="agent",
+                agent=",".join(plan),
+            )
 
         if not plan:
             logger.info("Supervisor routing -> fallback | reason=%s", reason)

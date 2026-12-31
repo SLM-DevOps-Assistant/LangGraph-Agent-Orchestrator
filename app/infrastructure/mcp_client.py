@@ -11,6 +11,7 @@ import httpx
 from app.config import Settings
 from app.core.errors import ToolPermissionError, UpstreamServiceError
 from app.core.logging import get_logger
+from app.infrastructure.streaming import get_stream_emitter, humanize_tool_status
 from app.security.prompt_guard import PromptGuard
 from app.security.secret_scanner import SecretScanner
 
@@ -115,6 +116,15 @@ class HTTPMCPClient:
         """Validate agent tool permission, execute MCP call, and scrub/frame untrusted output."""
         if tool_name not in allowed_tools:
             raise ToolPermissionError(tool_name=tool_name, agent_name=agent_name)
+
+        emitter = get_stream_emitter()
+        if emitter is not None:
+            emitter.emit_status(
+                humanize_tool_status(tool_name),
+                stage="tool",
+                tool=tool_name,
+                agent=agent_name,
+            )
 
         if tool_name in SANDBOX_TOOLS:
             raw = await self._execute_sandbox_tool(tool_name, arguments, auth_token=auth_token)

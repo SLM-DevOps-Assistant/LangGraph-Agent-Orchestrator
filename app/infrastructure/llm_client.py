@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from app.config import Settings
 from app.core.errors import UpstreamServiceError
 from app.core.logging import get_logger
+from app.infrastructure.streaming import get_stream_emitter
 from app.security.prompt_guard import UNTRUSTED_DATA_SECURITY_POLICY
 
 logger = get_logger("infrastructure.llm_client")
@@ -85,36 +86,20 @@ class OpenAICompatibleLLMClient:
             len(tools) if tools else 0,
         )
 
+        emitter = get_stream_emitter()
+        should_stream = emitter is not None and not emitter.suppress_tokens
+
         try:
-            response = await self._client.chat.completions.create(**kwargs)
+            if should_stream:
+                content, parsed_tool_calls = await self._stream_completion(kwargs, emitter)
+            else:
+                response = await self._client.chat.completions.create(**kwargs)
+                choice = response.choices[0].message
+                content = choice.content or ""
+                parsed_tool_calls = self._parse_tool_calls(choice.tool_calls or [])
         except Exception as exc:
             logger.error("LLM completion failed: %s", exc, exc_info=True)
             raise UpstreamServiceError("LLM", str(exc)) from exc
-
-        choice = response.choices[0].message
-        parsed_tool_calls: list[dict[str, Any]] = []
-
-        for tc in choice.tool_calls or []:
-            raw_args = tc.function.arguments
-            if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError:
-                    args = {"raw_arguments": raw_args}
-            elif isinstance(raw_args, dict):
-                args = raw_args
-            else:
-                args = {}
-
-            parsed_tool_calls.append(
-                {
-                    "id": tc.id,
-                    "name": tc.function.name,
-                    "args": args,
-                }
-            )
-
-        content = choice.content or ""
 
         # Guard against SLMs/DeepSeek leaking raw `<｜DSML｜...>` tool-call markup into plain text
         # when tools are disabled (e.g., after exhausting the per-run tool budget).
@@ -147,6 +132,125 @@ class OpenAICompatibleLLMClient:
             content=content,
             tool_calls=parsed_tool_calls,
         )
+
+    @staticmethod
+    def _parse_tool_calls(raw_calls: list[Any]) -> list[dict[str, Any]]:
+        parsed: list[dict[str, Any]] = []
+        for tc in raw_calls:
+            raw_args = tc.function.arguments
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    args = {"raw_arguments": raw_args}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {}
+
+            parsed.append(
+                {
+                    "id": tc.id,
+                    "name": tc.function.name,
+                    "args": args,
+                }
+            )
+        return parsed
+
+    async def _stream_completion(
+        self,
+        kwargs: dict[str, Any],
+        emitter: Any,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Stream token deltas live while safely hiding XML `<document_artifact>` and DSML blocks."""
+        stream = await self._client.chat.completions.create(**kwargs, stream=True)
+        content_parts: list[str] = []
+        tool_acc: dict[int, dict[str, str]] = {}
+
+        pending = ""
+        in_artifact = False
+        suppress_rest = False
+
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    idx = tc.index if tc.index is not None else 0
+                    slot = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function and tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
+
+            if delta.content:
+                content_parts.append(delta.content)
+                if suppress_rest:
+                    continue
+
+                pending += delta.content
+
+                if _LEAKED_TOOL_MARKUP_RE.search(pending):
+                    suppress_rest = True
+                    pending = ""
+                    continue
+
+                if in_artifact:
+                    end_idx = pending.lower().find("</document_artifact>")
+                    if end_idx != -1:
+                        pending = pending[end_idx + len("</document_artifact>") :]
+                        in_artifact = False
+                    else:
+                        # Keep only tail needed to detect closing tag
+                        if len(pending) > 32:
+                            pending = pending[-32:]
+                        continue
+
+                start_idx = pending.lower().find("<document_artifact")
+                if start_idx != -1:
+                    before = pending[:start_idx]
+                    if before:
+                        emitter.emit_delta(before)
+                    emitter.emit_status("Preparing interactive file preview", stage="artifact")
+                    pending = pending[start_idx:]
+                    in_artifact = True
+                    continue
+
+                # Hold back potential partial `<document_artifact` or `<｜DSML｜` prefix
+                lt_idx = pending.rfind("<")
+                if lt_idx != -1 and len(pending) - lt_idx < 24:
+                    safe = pending[:lt_idx]
+                    if safe:
+                        emitter.emit_delta(safe)
+                    pending = pending[lt_idx:]
+                else:
+                    emitter.emit_delta(pending)
+                    pending = ""
+
+        if pending and not in_artifact and not suppress_rest:
+            emitter.emit_delta(pending)
+
+        parsed_tool_calls: list[dict[str, Any]] = []
+        for idx in sorted(tool_acc.keys()):
+            slot = tool_acc[idx]
+            raw_args = slot["arguments"]
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                args = {"raw_arguments": raw_args}
+            parsed_tool_calls.append(
+                {
+                    "id": slot["id"] or f"call_{idx}",
+                    "name": slot["name"],
+                    "args": args,
+                }
+            )
+
+        return "".join(content_parts), parsed_tool_calls
 
 
 def serialize_messages_for_openai(
