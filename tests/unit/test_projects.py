@@ -148,12 +148,19 @@ async def test_projects_crud_and_orchestrator_context_injection(tmp_path) -> Non
 
             # Specialist LLM call (2nd call after router) must include project context & file
             assert len(llm.calls) >= 2
+            router_user = llm.calls[0]["messages"][-1]["content"]
+            assert "https://github.com/acme/payments" in router_user
+
             specialist_system = llm.calls[1]["messages"][0]["content"]
+            specialist_user = llm.calls[1]["messages"][-1]["content"]
             assert "Payments Service" in specialist_system
             assert "https://github.com/acme/payments" in specialist_system
             assert "Follow strict PCI-DSS and SOC2 rules." in specialist_system
             assert "runbook.md" in specialist_system
             assert "Always drain workers before deploying." in specialist_system
+            assert "owner=acme" in specialist_user
+            assert "repo=payments" in specialist_user
+            assert "branch=develop" in specialist_user
 
             # 5. Verify thread is linked to project_id and filterable
             threads_resp = client.get(

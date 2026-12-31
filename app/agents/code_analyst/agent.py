@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 
 from app.agents.base import AgentMetadata, BaseAgent
-from app.agents.project_context import append_project_context
+from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.code_analyst.prompts import CODE_ANALYST_SYSTEM_PROMPT
 from app.agents.code_analyst.tools import (
     CODE_ANALYST_ALLOWED_TOOLS,
@@ -122,9 +122,14 @@ class CodeAnalystAgent(BaseAgent):
             get_code_analyst_tools(provider) if tool_calls_so_far < self._max_tool_calls else None
         )
 
-        history = serialize_messages_for_openai(
-            system_prompt=append_project_context(CODE_ANALYST_SYSTEM_PROMPT, state.get("metadata")),
-            messages=state["messages"],
+        history = inject_project_hint_into_messages(
+            serialize_messages_for_openai(
+                system_prompt=append_project_context(
+                    CODE_ANALYST_SYSTEM_PROMPT, state.get("metadata")
+                ),
+                messages=state["messages"],
+            ),
+            state.get("metadata"),
         )
         if tools_available is None:
             history.append({"role": "user", "content": FINAL_SYNTHESIS_DIRECTIVE})

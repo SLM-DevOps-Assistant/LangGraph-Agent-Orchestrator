@@ -16,7 +16,7 @@ from app.agents.artifacts import (
     infer_language_from_filename,
 )
 from app.agents.base import AgentMetadata, BaseAgent
-from app.agents.project_context import append_project_context
+from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.devops.prompts import DEVOPS_SYSTEM_PROMPT
 from app.agents.devops.tools import (
     CREATE_OR_UPDATE_FILE,
@@ -145,9 +145,12 @@ class DevOpsAgent(BaseAgent):
             get_devops_tools(provider) if tool_calls_so_far < self._max_tool_calls else None
         )
 
-        history = serialize_messages_for_openai(
-            system_prompt=append_project_context(DEVOPS_SYSTEM_PROMPT, state.get("metadata")),
-            messages=state["messages"],
+        history = inject_project_hint_into_messages(
+            serialize_messages_for_openai(
+                system_prompt=append_project_context(DEVOPS_SYSTEM_PROMPT, state.get("metadata")),
+                messages=state["messages"],
+            ),
+            state.get("metadata"),
         )
         if tools_available is None:
             history.append({"role": "user", "content": FINAL_SYNTHESIS_DIRECTIVE})

@@ -142,7 +142,7 @@ def create_supervisor_router_node(
 
         project_repo_url = extract_project_repo_url(state.get("metadata"))
         effective_routing_prompt = (
-            f"{latest_prompt}\n(Active project repository: {project_repo_url})"
+            f"[Attached Project Repository: {project_repo_url}]\n{latest_prompt}"
             if project_repo_url and project_repo_url not in latest_prompt
             else latest_prompt
         )
@@ -155,7 +155,7 @@ def create_supervisor_router_node(
                     include_files=False,
                 ),
             },
-            {"role": "user", "content": latest_prompt},
+            {"role": "user", "content": effective_routing_prompt},
         ]
 
         try:
