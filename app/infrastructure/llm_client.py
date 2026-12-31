@@ -25,6 +25,8 @@ _STRIP_DSML_BLOCK_RE = re.compile(
     r"<\s*[|｜]\s*DSML\s*[|｜].*",
     re.DOTALL | re.IGNORECASE,
 )
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 FINAL_SYNTHESIS_DIRECTIVE = (
     "Tool call budget has been reached. Do NOT invoke any more tools and do NOT output "
@@ -101,6 +103,13 @@ class OpenAICompatibleLLMClient:
             logger.error("LLM completion failed: %s", exc, exc_info=True)
             raise UpstreamServiceError("LLM", str(exc)) from exc
 
+        # Compact SLMs (e.g. Qwen2.5-Coder QLoRA) may emit tool calls as `<tool_call>` or fenced JSON
+        if tools and not parsed_tool_calls and content:
+            recovered = self._extract_inline_tool_calls(content, tools)
+            if recovered:
+                parsed_tool_calls = recovered
+                content = ""
+
         # Guard against SLMs/DeepSeek leaking raw `<｜DSML｜...>` tool-call markup into plain text
         # when tools are disabled (e.g., after exhausting the per-run tool budget).
         if not parsed_tool_calls and _LEAKED_TOOL_MARKUP_RE.search(content):
@@ -132,6 +141,48 @@ class OpenAICompatibleLLMClient:
             content=content,
             tool_calls=parsed_tool_calls,
         )
+
+    @staticmethod
+    def _extract_inline_tool_calls(
+        content: str,
+        tools: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Recover tool calls emitted as `<tool_call>` or JSON blocks against the tool allow-list."""
+        allowed_names = {
+            str(t["function"]["name"])
+            for t in tools
+            if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+        }
+        if not allowed_names:
+            return []
+
+        candidates: list[str] = _TOOL_CALL_TAG_RE.findall(content)
+        if not candidates:
+            candidates = _JSON_FENCE_RE.findall(content)
+        if not candidates:
+            stripped = content.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                candidates = [stripped]
+
+        recovered: list[dict[str, Any]] = []
+        for idx, raw_candidate in enumerate(candidates):
+            try:
+                obj = json.loads(raw_candidate.strip())
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            name = obj.get("name")
+            args = obj.get("arguments", obj.get("args", {}))
+            if isinstance(name, str) and name in allowed_names and isinstance(args, dict):
+                recovered.append(
+                    {
+                        "id": f"call_slm_{idx}",
+                        "name": name,
+                        "args": args,
+                    }
+                )
+        return recovered
 
     @staticmethod
     def _parse_tool_calls(raw_calls: list[Any]) -> list[dict[str, Any]]:
@@ -170,6 +221,9 @@ class OpenAICompatibleLLMClient:
         pending = ""
         in_artifact = False
         suppress_rest = False
+        has_tools = bool(kwargs.get("tools"))
+        leading_buffer = ""
+        buffering_tool_probe = has_tools
 
         async for chunk in stream:
             if not chunk.choices:
@@ -192,7 +246,25 @@ class OpenAICompatibleLLMClient:
                 if suppress_rest:
                     continue
 
-                pending += delta.content
+                if buffering_tool_probe:
+                    leading_buffer += delta.content
+                    stripped_lead = leading_buffer.lstrip()
+                    if not stripped_lead:
+                        continue
+                    looks_like_tool = stripped_lead.startswith(("<tool_call>", "```", "{"))
+                    if looks_like_tool and len(leading_buffer) < 1024:
+                        continue
+                    buffering_tool_probe = False
+                    if looks_like_tool and self._extract_inline_tool_calls(
+                        leading_buffer, kwargs["tools"]
+                    ):
+                        suppress_rest = True
+                        leading_buffer = ""
+                        continue
+                    pending += leading_buffer
+                    leading_buffer = ""
+                else:
+                    pending += delta.content
 
                 if _LEAKED_TOOL_MARKUP_RE.search(pending):
                     suppress_rest = True
@@ -230,6 +302,13 @@ class OpenAICompatibleLLMClient:
                 else:
                     emitter.emit_delta(pending)
                     pending = ""
+
+        if buffering_tool_probe and leading_buffer:
+            if self._extract_inline_tool_calls(leading_buffer, kwargs.get("tools") or []):
+                leading_buffer = ""
+            else:
+                pending += leading_buffer
+                leading_buffer = ""
 
         if pending and not in_artifact and not suppress_rest:
             emitter.emit_delta(pending)
