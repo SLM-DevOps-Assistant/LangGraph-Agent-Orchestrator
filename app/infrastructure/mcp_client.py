@@ -23,6 +23,7 @@ SANDBOX_TOOLS: frozenset[str] = frozenset(
         "run_repository_tests",
         "verify_patch_and_tests",
         "validate_devops_configs",
+        "run_trivy_scan",
     }
 )
 
@@ -199,9 +200,19 @@ class HTTPMCPClient:
         auth_token: str | None = None,
     ) -> str:
         """Dispatch static analysis or test execution to the isolated Sandbox MCP container."""
+        result = await self.execute_sandbox_json(tool_name, arguments, auth_token=auth_token)
+        return json.dumps(result, indent=2)
+
+    async def execute_sandbox_json(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        auth_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a Sandbox MCP tool and return its raw JSON result dictionary."""
         url = f"{self._sandbox_base_url}/tools/execute"
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        # Forward only user OAuth token (or fallback PAT if needed) so private repos can clone
         effective_token = (auth_token or "").strip()
         if effective_token:
             headers["Authorization"] = f"Bearer {effective_token}"
@@ -223,7 +234,20 @@ class HTTPMCPClient:
             raise UpstreamServiceError("Sandbox MCP", str(exc)) from exc
 
         result = data.get("result", data)
-        return json.dumps(result, indent=2)
+        return result if isinstance(result, dict) else {"raw": result}
+
+    async def get_trivy_db_status(self) -> dict[str, Any]:
+        """Query the Sandbox MCP Trivy DB cache metadata."""
+        url = f"{self._sandbox_base_url}/trivy/db-status"
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                data = response.json()
+                return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            logger.warning("Failed to fetch Sandbox Trivy DB status: %s", exc)
+            return {}
 
     async def _execute_integrations_tool(
         self,
