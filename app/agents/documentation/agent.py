@@ -12,7 +12,6 @@ from langgraph.graph import END, StateGraph
 
 from app.agents.artifacts import extract_github_url, extract_inline_artifacts
 from app.agents.base import AgentMetadata, BaseAgent
-from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.documentation.prompts import DOCUMENTATION_SYSTEM_PROMPT
 from app.agents.documentation.tools import (
     CREATE_OR_UPDATE_FILE,
@@ -23,6 +22,7 @@ from app.agents.documentation.tools import (
     get_documentation_tools,
     is_allowed_doc_path,
 )
+from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.shared_tools import (
     GET_FILE_CONTENTS,
     GITLAB_CREATE_OR_UPDATE_FILE,

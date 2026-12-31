@@ -9,12 +9,12 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 
 from app.agents.base import AgentMetadata, BaseAgent
-from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.code_analyst.prompts import CODE_ANALYST_SYSTEM_PROMPT
 from app.agents.code_analyst.tools import (
     CODE_ANALYST_ALLOWED_TOOLS,
     get_code_analyst_tools,
 )
+from app.agents.project_context import append_project_context, inject_project_hint_into_messages
 from app.agents.shared_tools import detect_vcs_provider, resolve_provider_token
 from app.core.errors import ToolPermissionError
 from app.core.logging import get_logger
